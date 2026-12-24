@@ -1,0 +1,254 @@
+//
+//  ReaderState.swift
+//  Scriptorium
+//
+
+import Foundation
+import Observation
+import PDFKit
+import SwiftUI
+
+/// Strumenti di annotazione disponibili nella toolbar inferiore.
+enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
+    case none
+    case pen
+    case pencil
+    case highlighterYellow
+    case highlighterPink
+    case eraser
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none:
+            return "Lettura"
+        case .pen:
+            return "Penna"
+        case .pencil:
+            return "Matita"
+        case .highlighterYellow:
+            return "Evidenziatore giallo"
+        case .highlighterPink:
+            return "Evidenziatore rosa"
+        case .eraser:
+            return "Gomma"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .none:
+            return "hand.point.up.left"
+        case .pen:
+            return "pencil.tip"
+        case .pencil:
+            return "pencil"
+        case .highlighterYellow:
+            return "highlighter"
+        case .highlighterPink:
+            return "highlighter"
+        case .eraser:
+            return "eraser"
+        }
+    }
+
+    var tintColor: Color {
+        switch self {
+        case .none:
+            return .primary
+        case .pen:
+            return Color(red: 0.16, green: 0.24, blue: 0.42)
+        case .pencil:
+            return Color(red: 0.34, green: 0.33, blue: 0.31)
+        case .highlighterYellow:
+            return Color(red: 0.96, green: 0.80, blue: 0.18)
+        case .highlighterPink:
+            return Color(red: 0.94, green: 0.47, blue: 0.63)
+        case .eraser:
+            return Color(red: 0.72, green: 0.40, blue: 0.38)
+        }
+    }
+}
+
+/// Stato reattivo principale del lettore PDF.
+@Observable
+final class ReaderState {
+    var pdfDocument: PDFDocument?
+    var documentTitle: String = "Nessun documento"
+    var currentSpreadIndex: Int = 0
+    var bookmarks: Set<Int> = []
+    /// Tempo trascorso nella sessione di lettura corrente, espresso in minuti.
+    var readingMinutes: Int = 0
+    var selectedTool: AnnotationTool = .none
+
+    /// Sincronizzato con il layout effettivo di `BookSpreadView`.
+    var isTwoPageMode: Bool = true
+
+    /// Numero totale di pagine nel documento corrente.
+    var pageCount: Int {
+        pdfDocument?.pageCount ?? 0
+    }
+
+    var hasDocument: Bool {
+        pdfDocument != nil && pageCount > 0
+    }
+
+    /// Indice massimo consentito per `currentSpreadIndex` in base alla modalità pagina singola/doppia.
+    var maxSpreadIndex: Int {
+        guard pageCount > 0 else { return 0 }
+        return isTwoPageMode ? (pageCount - 1) / 2 : pageCount - 1
+    }
+
+    /// Indice 0-based della pagina sinistra (o dell'unica pagina in modalità singola).
+    var leftPageIndex: Int? {
+        guard hasDocument else { return nil }
+        let index = isTwoPageMode ? currentSpreadIndex * 2 : currentSpreadIndex
+        return index < pageCount ? index : nil
+    }
+
+    /// Indice 0-based della pagina destra (solo in modalità affiancata).
+    var rightPageIndex: Int? {
+        guard hasDocument, isTwoPageMode else { return nil }
+        let index = currentSpreadIndex * 2 + 1
+        return index < pageCount ? index : nil
+    }
+
+    /// Intervallo 0-based delle pagine visibili nello spread corrente.
+    var visiblePageIndices: [Int] {
+        [leftPageIndex, rightPageIndex].compactMap { $0 }
+    }
+
+    /// Oggetto `PDFPage` per la pagina sinistra (o singola).
+    var leftPage: PDFPage? {
+        guard let index = leftPageIndex else { return nil }
+        return pdfDocument?.page(at: index)
+    }
+
+    /// Oggetto `PDFPage` per la pagina destra.
+    var rightPage: PDFPage? {
+        guard let index = rightPageIndex else { return nil }
+        return pdfDocument?.page(at: index)
+    }
+
+    /// Etichetta formattata per la barra inferiore (es. "12 – 13" oppure "12").
+    var pageIndicatorText: String {
+        guard let left = leftPageIndex else { return "–" }
+        if let right = rightPageIndex {
+            return "\(left + 1) – \(right + 1)"
+        }
+        return "\(left + 1)"
+    }
+
+    /// Testo formattato del timer di lettura (es. "0'").
+    var readingTimerText: String {
+        "\(readingMinutes)'"
+    }
+
+    /// Rapporto (0...1) delle pagine già lette rispetto al totale.
+    var readRatio: Double {
+        guard pageCount > 1, let left = leftPageIndex else { return 0.5 }
+        return min(max(Double(left) / Double(pageCount - 1), 0.0), 1.0)
+    }
+
+    /// Rapporto (0...1) delle pagine rimanenti rispetto al totale.
+    var remainingRatio: Double {
+        guard pageCount > 1 else { return 0.5 }
+        let lastVisible = rightPageIndex ?? leftPageIndex ?? 0
+        return min(max(Double(pageCount - 1 - lastVisible) / Double(pageCount - 1), 0.0), 1.0)
+    }
+
+    var canGoBackward: Bool {
+        hasDocument && currentSpreadIndex > 0
+    }
+
+    var canGoForward: Bool {
+        hasDocument && currentSpreadIndex < maxSpreadIndex
+    }
+
+    var isCurrentSpreadBookmarked: Bool {
+        visiblePageIndices.contains { bookmarks.contains($0) }
+    }
+
+    func goToPrevious() {
+        guard canGoBackward else { return }
+        currentSpreadIndex -= 1
+    }
+
+    func goToNext() {
+        guard canGoForward else { return }
+        currentSpreadIndex += 1
+    }
+
+    func toggleBookmark() {
+        guard !visiblePageIndices.isEmpty else { return }
+        if isCurrentSpreadBookmarked {
+            for index in visiblePageIndices {
+                bookmarks.remove(index)
+            }
+        } else if let primaryIndex = leftPageIndex {
+            bookmarks.insert(primaryIndex)
+        }
+    }
+
+    /// Aggiorna la modalità doppia/singola preservando la pagina corrente.
+    func updateTwoPageMode(_ twoPage: Bool) {
+        guard isTwoPageMode != twoPage else { return }
+        let anchorPage = leftPageIndex ?? 0
+        isTwoPageMode = twoPage
+        if hasDocument {
+            currentSpreadIndex = twoPage ? anchorPage / 2 : anchorPage
+            clampSpreadIndex()
+        } else {
+            currentSpreadIndex = 0
+        }
+    }
+
+    /// Carica un documento PDF da URL gestendo correttamente i permessi security-scoped.
+    func loadDocument(from url: URL) throws {
+        let didStartAccessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccessing {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        guard let document = PDFDocument(url: url), document.pageCount > 0 else {
+            throw ReaderError.unreadablePDF
+        }
+
+        let title = url.deletingPathExtension().lastPathComponent
+        loadDocument(document, title: title.isEmpty ? "Documento PDF" : title)
+    }
+
+    /// Imposta un `PDFDocument` già aperto e azzera lo stato della sessione.
+    func loadDocument(_ document: PDFDocument, title: String) {
+        pdfDocument = document
+        documentTitle = title
+        currentSpreadIndex = 0
+        bookmarks.removeAll()
+        readingMinutes = 0
+        selectedTool = .none
+    }
+
+    /// Avanza il timer di lettura di 1 minuto quando il documento è aperto.
+    func tickReadingMinute() {
+        guard hasDocument else { return }
+        readingMinutes += 1
+    }
+
+    private func clampSpreadIndex() {
+        currentSpreadIndex = min(max(currentSpreadIndex, 0), maxSpreadIndex)
+    }
+}
+
+enum ReaderError: LocalizedError {
+    case unreadablePDF
+
+    var errorDescription: String? {
+        switch self {
+        case .unreadablePDF:
+            return "Impossibile aprire il file PDF selezionato."
+        }
+    }
+}

@@ -1,6 +1,6 @@
 //
-//  FolioReaderUITests.swift
-//  FolioReaderUITests
+//  ScriptoriumUITests.swift
+//  ScriptoriumUITests
 //
 //  Created by Nicolas Vurro on 24/12/2026.
 //
@@ -9,7 +9,7 @@ import Testing
 import XCUIAutomation
 
 @MainActor
-struct FolioReaderUITests {
+struct ScriptoriumUITests {
     let app = XCUIApplication()
 
     init() {
