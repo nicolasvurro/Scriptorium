@@ -7,12 +7,13 @@
 
 import PDFKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @State private var readerState = ReaderState()
     @State private var isImporterPresented = false
+    @State private var isFolderImporterPresented = false
     @State private var errorMessage: String?
-    @State private var openingRequest: BookOpeningRequest?
 
     var body: some View {
         ZStack {
@@ -20,7 +21,7 @@ struct ContentView: View {
             ScriptoriumDeskBackground(isLampLit: readerState.isLampLit)
                 .ignoresSafeArea()
 
-            // Codice aperto centrato sullo scrittoio
+            // Codice aperto sulla scrivania 3D a tutta finestra (nessun bordo tagliato)
             BookSpreadView(
                 state: readerState,
                 onOpenPDF: {
@@ -32,9 +33,7 @@ struct ContentView: View {
                     }
                 }
             )
-            .padding(.horizontal, 30)
-            .padding(.top, 78)
-            .padding(.bottom, 86)
+            .ignoresSafeArea()
 
             // Barre floating superiore e inferiore in vetro scuro con filo d'ottone
             VStack {
@@ -54,41 +53,47 @@ struct ContentView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 18)
             }
+            .zIndex(5)
 
-            // Vera libreria in legno di noce con dorsi verticali e lampada a olio
+            // Vera libreria in legno di noce con soli scaffali e volumi reali
             if readerState.isLibraryPresented {
                 LibraryShelfView(
                     state: readerState,
                     onSelectBook: { entry in
-                        openBookWithAnimation(entry)
+                        openBookSmoothly(entry)
                     },
                     onAddPDF: {
                         isImporterPresented = true
+                    },
+                    onImportFolder: {
+                        isFolderImporterPresented = true
                     },
                     onError: { message in
                         errorMessage = message
                     }
                 )
-                .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                .fileImporter(
+                    isPresented: $isFolderImporterPresented,
+                    allowedContentTypes: [.folder],
+                    allowsMultipleSelection: false
+                ) { result in
+                    switch result {
+                    case .success(let urls):
+                        guard let url = urls.first else { return }
+                        do {
+                            try readerState.importFolderAsShelf(from: url)
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    case .failure(let error):
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .transition(.opacity)
                 .zIndex(10)
             }
-
-            // Animazione fisica del libro estratto dalla libreria che si apre sullo scrittoio
-            if let request = openingRequest {
-                BookOpeningOverlay(
-                    request: request,
-                    isLampLit: readerState.isLampLit,
-                    onComplete: {
-                        withAnimation(.easeOut(duration: 0.22)) {
-                            openingRequest = nil
-                        }
-                    }
-                )
-                .transition(.opacity)
-                .zIndex(20)
-            }
         }
-        .animation(.easeInOut(duration: 0.28), value: readerState.isLibraryPresented)
+        .animation(.easeInOut(duration: 0.36), value: readerState.isLibraryPresented)
         #if os(macOS)
         .frame(minWidth: 740, minHeight: 520)
         #endif
@@ -126,6 +131,21 @@ struct ContentView: View {
                     readerState.redoAnnotation()
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
+
+                Button("Aumenta zoom") {
+                    readerState.zoomIn()
+                }
+                .keyboardShortcut("+", modifiers: .command)
+
+                Button("Riduci zoom") {
+                    readerState.zoomOut()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+
+                Button("Ripristina zoom") {
+                    readerState.resetZoom()
+                }
+                .keyboardShortcut("0", modifiers: .command)
             }
             .labelsHidden()
             .opacity(0)
@@ -158,14 +178,11 @@ struct ContentView: View {
         }
     }
 
-    private func openBookWithAnimation(_ entry: LibraryEntry) {
+    private func openBookSmoothly(_ entry: LibraryEntry) {
         do {
-            try readerState.openLibraryEntry(entry)
-            openingRequest = BookOpeningRequest(
-                entry: entry,
-                pdfURL: readerState.libraryFileURL(for: entry),
-                targetSpreadIndex: readerState.currentSpreadIndex
-            )
+            try withAnimation(.easeInOut(duration: 0.36)) {
+                try readerState.openLibraryEntry(entry)
+            }
         } catch {
             errorMessage = error.localizedDescription
         }

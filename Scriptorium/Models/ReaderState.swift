@@ -91,11 +91,20 @@ final class ReaderState {
     /// Annotazioni vettoriali salvate in memoria, indicizzate per numero di pagina (0-based).
     var annotationsByPage: [Int: [AnnotationStroke]] = [:]
 
-    /// Volumi custoditi nello scaffale dello Scriptorium.
+    /// Volumi e scaffali reali custoditi nello Scriptorium (l'app si apre direttamente qui).
+    var libraryShelves: [LibraryShelf] = [LibraryShelf.defaultShelf]
     var libraryEntries: [LibraryEntry] = []
-    var isLibraryPresented: Bool = false
+    var isLibraryPresented: Bool = true
     /// Controlla la lampada a olio sullo scrittoio e nello scaffale.
     var isLampLit: Bool = true
+
+    /// Incrementato quando un libro viene aperto dalla libreria o da file per avviare l'animazione 3D di apertura copertina.
+    private(set) var openAnimationID: Int = 0
+
+    /// Livello di zoom corrente nella scena 3D di lettura (`1.0` = vista intera, fino a `2.6`).
+    var zoomLevel: Double = 1.0
+    private(set) var requestedZoomLevel: Double = 1.0
+    private(set) var zoomRequestID: Int = 0
 
     /// Informazioni sull'ultimo sfoglio per guidare l'animazione 3D in `BookSpreadView`.
     private(set) var lastTurnDirection: PageTurnDirection = .forward
@@ -123,7 +132,9 @@ final class ReaderState {
     ) {
         self.annotationStore = annotationStore
         self.libraryStore = libraryStore
-        self.libraryEntries = libraryStore.loadEntries()
+        let catalog = libraryStore.loadCatalog()
+        self.libraryShelves = catalog.shelves
+        self.libraryEntries = catalog.entries
     }
 
     /// Numero totale di pagine nel documento corrente.
@@ -317,7 +328,23 @@ final class ReaderState {
 
     func removeLibraryEntry(_ entry: LibraryEntry) {
         try? libraryStore.removeEntry(id: entry.id)
-        libraryEntries = libraryStore.loadEntries()
+        refreshLibraryState()
+    }
+
+    func importFolderAsShelf(from folderURL: URL) throws {
+        _ = try libraryStore.importFolder(at: folderURL)
+        refreshLibraryState()
+    }
+
+    func removeShelf(_ shelf: LibraryShelf) {
+        try? libraryStore.removeShelf(id: shelf.id)
+        refreshLibraryState()
+    }
+
+    private func refreshLibraryState() {
+        let catalog = libraryStore.loadCatalog()
+        libraryShelves = catalog.shelves
+        libraryEntries = catalog.entries
     }
 
     /// URL locale della copia PDF salvata nello scaffale per renderizzarne la copertina reale.
@@ -347,7 +374,7 @@ final class ReaderState {
            ) {
             restoredSpread = entry.lastSpreadIndex
             restoredBookmarks = Set(entry.bookmarks)
-            libraryEntries = libraryStore.loadEntries()
+            refreshLibraryState()
         }
 
         pdfDocument = document
@@ -361,7 +388,43 @@ final class ReaderState {
         redoStack.removeAll()
         readingMinutes = 0
         selectedTool = .none
+        zoomLevel = 1.0
+        requestedZoomLevel = 1.0
+        openAnimationID += 1
         isLibraryPresented = false
+    }
+
+    // MARK: - Zoom Camera
+
+    static let minZoomLevel: Double = 1.0
+    static let maxZoomLevel: Double = 2.6
+
+    func zoomIn() {
+        requestZoom(min(requestedZoomLevel + 0.35, Self.maxZoomLevel))
+    }
+
+    func zoomOut() {
+        requestZoom(max(requestedZoomLevel - 0.35, Self.minZoomLevel))
+    }
+
+    func resetZoom() {
+        requestZoom(Self.minZoomLevel)
+    }
+
+    func requestZoom(_ level: Double) {
+        let clamped = min(max(level, Self.minZoomLevel), Self.maxZoomLevel)
+        requestedZoomLevel = clamped
+        zoomLevel = clamped
+        zoomRequestID += 1
+    }
+
+    /// Mantiene sincronizzato lo stato con gesti diretti sulla camera (pinch, rotella, doppio clic) senza rilanciare una richiesta.
+    func syncZoomLevelFromCamera(_ level: Double) {
+        let clamped = min(max(level, Self.minZoomLevel), Self.maxZoomLevel)
+        requestedZoomLevel = clamped
+        if abs(zoomLevel - clamped) > 0.005 {
+            zoomLevel = clamped
+        }
     }
 
     // MARK: - Annotazioni e Undo/Redo
@@ -474,7 +537,7 @@ final class ReaderState {
             spreadIndex: currentSpreadIndex,
             bookmarks: bookmarks
         )
-        libraryEntries = libraryStore.loadEntries()
+        refreshLibraryState()
     }
 
     /// Avanza il timer di lettura di 1 minuto quando il documento è aperto.

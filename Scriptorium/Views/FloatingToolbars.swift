@@ -263,6 +263,55 @@ struct BottomFloatingToolbar: View {
                 .help("Ripeti annotazione (⇧⌘Z)")
                 .accessibilityLabel("Ripeti annotazione")
             }
+
+            Rectangle()
+                .fill(ScriptoriumPalette.antiqueGold.opacity(0.24))
+                .frame(width: 0.75, height: 18)
+
+            // Controlli zoom scena 3D (⌘+ / ⌘- / ⌘0)
+            HStack(spacing: 2) {
+                Button {
+                    state.zoomOut()
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(width: 26, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!state.hasDocument || state.zoomLevel <= ReaderState.minZoomLevel + 0.01)
+                .opacity(state.hasDocument && state.zoomLevel > ReaderState.minZoomLevel + 0.01 ? 1.0 : 0.30)
+                .help("Riduci zoom (⌘-)")
+
+                Button {
+                    state.resetZoom()
+                } label: {
+                    Text("\(Int((state.zoomLevel * 100).rounded()))%")
+                        .font(.system(size: 11.5, weight: .medium, design: .serif).monospacedDigit())
+                        .frame(minWidth: 38)
+                        .foregroundStyle(
+                            state.zoomLevel > 1.05
+                                ? ScriptoriumPalette.brassHighlight
+                                : Color(red: 0.96, green: 0.91, blue: 0.82)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!state.hasDocument)
+                .help("Ripristina zoom (⌘0)")
+
+                Button {
+                    state.zoomIn()
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .frame(width: 26, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!state.hasDocument || state.zoomLevel >= ReaderState.maxZoomLevel - 0.01)
+                .opacity(state.hasDocument && state.zoomLevel < ReaderState.maxZoomLevel - 0.01 ? 1.0 : 0.30)
+                .help("Aumenta zoom (⌘+)")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
