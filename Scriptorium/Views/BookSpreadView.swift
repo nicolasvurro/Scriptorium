@@ -6,24 +6,77 @@
 import PDFKit
 import SwiftUI
 
-/// Vista skeuomorfica del libro fisico aperto sulla scrivania.
+/// Vista principale del codice aperto sullo scrittoio dello Scriptorium.
+/// Quando un PDF è aperto renderizza il motore 3D nativo SceneKit (`Book3DSceneView`)
+/// con la fisica di curvatura `LeafMeshPhysics` e ombre reali della lampada a olio.
 struct BookSpreadView: View {
     @Bindable var state: ReaderState
+    var onOpenPDF: (() -> Void)?
+    var onOpenLibrary: (() -> Void)?
 
-    /// Spessore massimo (in punti) del blocco pagine laterale.
-    private let maxStackThickness: CGFloat = 18
-    private let minStackThickness: CGFloat = 3
-    private let coverOverhangHorizontal: CGFloat = 12
-    private let coverOverhangVertical: CGFloat = 10
+    @State private var projectedLeftRect: CGRect = .zero
+    @State private var projectedRightRect: CGRect = .zero
 
     var body: some View {
         GeometryReader { geometry in
             let showSpread = shouldShowSpread(for: geometry.size)
-            let layout = computeLayout(in: geometry.size, showSpread: showSpread)
 
             ZStack {
-                bookAssembly(layout: layout, showSpread: showSpread)
-                    .frame(width: layout.totalWidth, height: layout.totalHeight)
+                if state.hasDocument {
+                    ZStack(alignment: .topLeading) {
+                        Book3DSceneView(state: state) { leftRect, rightRect in
+                            projectedLeftRect = leftRect
+                            projectedRightRect = rightRect
+                        }
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .allowsHitTesting(state.selectedTool == .none)
+
+                        // Overlay annotazioni 2D allineato via `projectPoint` quando uno strumento è attivo
+                        if state.selectedTool != .none {
+                            if let leftIndex = state.leftPageIndex,
+                               projectedLeftRect.width > 10,
+                               projectedLeftRect.height > 10 {
+                                AnnotationCanvasView(
+                                    state: state,
+                                    pageIndex: leftIndex,
+                                    pageSize: projectedLeftRect.size
+                                )
+                                .id(leftIndex)
+                                .position(x: projectedLeftRect.midX, y: projectedLeftRect.midY)
+                            }
+
+                            if let rightIndex = state.rightPageIndex,
+                               projectedRightRect.width > 10,
+                               projectedRightRect.height > 10 {
+                                AnnotationCanvasView(
+                                    state: state,
+                                    pageIndex: rightIndex,
+                                    pageSize: projectedRightRect.size
+                                )
+                                .id(rightIndex)
+                                .position(x: projectedRightRect.midX, y: projectedRightRect.midY)
+                            }
+                        }
+
+                        // Fettuccia segnalibro bordeaux che spunta dal bordo superiore del codice
+                        if state.isCurrentSpreadBookmarked && projectedRightRect.width > 20 {
+                            BookmarkRibbonView()
+                                .position(
+                                    x: projectedRightRect.maxX - 38,
+                                    y: max(projectedRightRect.minY + 12, 16)
+                                )
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.22), value: state.isCurrentSpreadBookmarked)
+                } else {
+                    emptyCodexView(in: geometry.size, showSpread: showSpread)
+                        .padding(.horizontal, 30)
+                        .padding(.top, 78)
+                        .padding(.bottom, 86)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
@@ -35,18 +88,6 @@ struct BookSpreadView: View {
         }
     }
 
-    // MARK: - Layout
-
-    private struct BookLayout {
-        let pageSize: CGSize
-        let leftStackWidth: CGFloat
-        let rightStackWidth: CGFloat
-        let pagesBlockWidth: CGFloat
-        let pagesBlockHeight: CGFloat
-        let totalWidth: CGFloat
-        let totalHeight: CGFloat
-    }
-
     private func shouldShowSpread(for size: CGSize) -> Bool {
         #if os(macOS)
         return true
@@ -55,436 +96,201 @@ struct BookSpreadView: View {
         #endif
     }
 
-    private func referencePageAspectRatio() -> CGFloat {
-        guard let page = state.leftPage ?? state.rightPage else {
-            return 0.70 // Proporzione classica di un libro stampato
-        }
-        let size = PDFPageRenderer.displaySize(for: page)
-        guard size.width > 0, size.height > 0 else { return 0.70 }
-        return size.width / size.height
-    }
-
-    private func computeLayout(in containerSize: CGSize, showSpread: Bool) -> BookLayout {
-        let leftStack = stackWidth(for: state.readRatio, compact: !showSpread)
-        let rightStack = stackWidth(for: state.remainingRatio, compact: !showSpread)
-
-        let reservedHorizontal = leftStack + rightStack + (coverOverhangHorizontal * 2) + 8
-        let reservedVertical = (coverOverhangVertical * 2) + 8
-
-        let availableWidth = max(containerSize.width - reservedHorizontal, 160)
-        let availableHeight = max(containerSize.height - reservedVertical, 200)
-
-        let aspectRatio = referencePageAspectRatio()
-        let pageCountFactor: CGFloat = showSpread ? 2.0 : 1.0
-
-        let maxPageWidthByWidth = availableWidth / pageCountFactor
-        let maxPageWidthByHeight = availableHeight * aspectRatio
-
-        let pageWidth = min(maxPageWidthByWidth, maxPageWidthByHeight)
-        let pageHeight = pageWidth / aspectRatio
-
-        let pagesBlockWidth = pageWidth * pageCountFactor
-        let totalWidth = pagesBlockWidth + leftStack + rightStack + (coverOverhangHorizontal * 2)
-        let totalHeight = pageHeight + (coverOverhangVertical * 2)
-
-        return BookLayout(
-            pageSize: CGSize(width: pageWidth, height: pageHeight),
-            leftStackWidth: leftStack,
-            rightStackWidth: rightStack,
-            pagesBlockWidth: pagesBlockWidth,
-            pagesBlockHeight: pageHeight,
-            totalWidth: totalWidth,
-            totalHeight: totalHeight
-        )
-    }
-
-    private func stackWidth(for ratio: Double, compact: Bool) -> CGFloat {
-        let effectiveMax = compact ? maxStackThickness * 0.65 : maxStackThickness
-        let effectiveMin = compact ? 2.0 : minStackThickness
-        let clamped = min(max(CGFloat(ratio), 0), 1)
-        return effectiveMin + (effectiveMax - effectiveMin) * clamped
-    }
-
-    // MARK: - Book Assembly
+    // MARK: - Empty Codex Spread (Ex Libris)
 
     @ViewBuilder
-    private func bookAssembly(layout: BookLayout, showSpread: Bool) -> some View {
+    private func emptyCodexView(in containerSize: CGSize, showSpread: Bool) -> some View {
+        let aspectRatio: CGFloat = 0.70
+        let factor: CGFloat = showSpread ? 2.0 : 1.0
+        let availableW = max(containerSize.width - 64, 160)
+        let availableH = max(containerSize.height - 40, 200)
+        let pageW = min(availableW / factor, availableH * aspectRatio)
+        let pageH = pageW / aspectRatio
+        let totalW = pageW * factor + 28
+        let totalH = pageH + 24
+
         ZStack {
-            // Copertina rigida scura leggermente sporgente sotto le pagine
-            HardcoverBackground(showSpread: showSpread)
-                .frame(width: layout.totalWidth, height: layout.totalHeight)
-                .shadow(color: Color.black.opacity(0.42), radius: 26, x: 0, y: 18)
-                .shadow(color: Color.black.opacity(0.24), radius: 6, x: 0, y: 4)
-
-            // Blocco pagine (spessori laterali + fogli + patina calda + piega centrale)
-            HStack(spacing: 0) {
-                PageEdgeStackView(side: .left, thickness: layout.leftStackWidth)
-                    .frame(width: layout.leftStackWidth, height: layout.pagesBlockHeight)
-
-                pagesSurface(layout: layout, showSpread: showSpread)
-                    .frame(width: layout.pagesBlockWidth, height: layout.pagesBlockHeight)
-
-                PageEdgeStackView(side: .right, thickness: layout.rightStackWidth)
-                    .frame(width: layout.rightStackWidth, height: layout.pagesBlockHeight)
-            }
-            .shadow(color: Color.black.opacity(0.32), radius: 6, x: 0, y: 3)
-            .overlay(alignment: .topTrailing) {
-                if state.isCurrentSpreadBookmarked {
-                    BookmarkRibbonView()
-                        .offset(x: -(layout.rightStackWidth + 32), y: -6)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-            }
-        }
-        .animation(.easeInOut(duration: 0.25), value: state.currentSpreadIndex)
-        .animation(.easeInOut(duration: 0.2), value: state.isCurrentSpreadBookmarked)
-    }
-
-    @ViewBuilder
-    private func pagesSurface(layout: BookLayout, showSpread: Bool) -> some View {
-        ZStack {
-            // Base carta neutra bianca su cui si applicano contenuto PDF e tinta multiply
-            Color.white
-
-            if state.hasDocument {
-                if showSpread {
-                    HStack(spacing: 0) {
-                        pageSlot(page: state.leftPage, pageIndex: state.leftPageIndex, size: layout.pageSize)
-                        pageSlot(page: state.rightPage, pageIndex: state.rightPageIndex, size: layout.pageSize)
-                    }
-                } else {
-                    pageSlot(page: state.leftPage, pageIndex: state.leftPageIndex, size: layout.pageSize)
-                }
-            } else {
-                emptyBookSpread(layout: layout, showSpread: showSpread)
-            }
-
-            // Effetto carta calda/ingiallita con blendMode(.multiply)
-            WarmPaperOverlay()
-                .allowsHitTesting(false)
-
-            // Ombra morbida nella piega centrale (gutter) oppure lungo il dorso in modalità singola
-            if showSpread {
-                GutterShadowOverlay()
-                    .allowsHitTesting(false)
-            } else {
-                SinglePageBindingShadow()
-                    .allowsHitTesting(false)
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 2.5, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                .stroke(Color.black.opacity(0.10), lineWidth: 0.5)
-        )
-    }
-
-    @ViewBuilder
-    private func pageSlot(page: PDFPage?, pageIndex: Int?, size: CGSize) -> some View {
-        ZStack {
-            Color.white
-
-            if let page {
-                let fittedSize = fittedPageSize(for: page, inside: size)
-                ZStack {
-                    PDFPageImageView(page: page, targetSize: fittedSize)
-                        .frame(width: fittedSize.width, height: fittedSize.height)
-                        .id(pageIndex ?? -1)
-
-                    if let pageIndex {
-                        AnnotationCanvasView(
-                            state: state,
-                            pageIndex: pageIndex,
-                            pageSize: fittedSize
-                        )
-                        .id(pageIndex)
-                    }
-                }
-                .frame(width: fittedSize.width, height: fittedSize.height)
-            } else {
-                // Foglio di chiusura leggermente più calmo quando lo spread è dispari
-                Color(red: 0.99, green: 0.985, blue: 0.97)
-                    .overlay(
-                        VStack(spacing: 8) {
-                            Image(systemName: "book.closed")
-                                .font(.title2)
-                                .foregroundStyle(Color.brown.opacity(0.25))
-                            Text("Fine del libro")
-                                .font(.caption.italic())
-                                .foregroundStyle(Color.brown.opacity(0.35))
-                        }
-                    )
-            }
-        }
-        .frame(width: size.width, height: size.height)
-        .clipped()
-    }
-
-    private func fittedPageSize(for page: PDFPage, inside containerSize: CGSize) -> CGSize {
-        let natural = PDFPageRenderer.displaySize(for: page)
-        guard natural.width > 0, natural.height > 0,
-              containerSize.width > 0, containerSize.height > 0 else {
-            return containerSize
-        }
-        let scale = min(containerSize.width / natural.width, containerSize.height / natural.height)
-        return CGSize(width: natural.width * scale, height: natural.height * scale)
-    }
-
-    @ViewBuilder
-    private func emptyBookSpread(layout: BookLayout, showSpread: Bool) -> some View {
-        let placeholderContent = VStack(spacing: 14) {
-            Image(systemName: "book.pages")
-                .font(.system(size: 38, weight: .light))
-                .foregroundStyle(Color(red: 0.42, green: 0.34, blue: 0.27).opacity(0.55))
-
-            Text("Scriptorium")
-                .font(.system(size: 24, weight: .medium, design: .serif))
-                .foregroundStyle(Color(red: 0.24, green: 0.19, blue: 0.15).opacity(0.85))
-
-            Text("Apri un file PDF dalla barra superiore\nper iniziare la lettura.")
-                .font(.system(size: 13, design: .serif))
-                .multilineTextAlignment(.center)
-                .foregroundStyle(Color(red: 0.36, green: 0.29, blue: 0.23).opacity(0.65))
-        }
-        .padding(24)
-
-        if showSpread {
-            HStack(spacing: 0) {
-                VStack(spacing: 10) {
-                    Text("EX LIBRIS")
-                        .font(.system(size: 11, weight: .semibold, design: .serif))
-                        .tracking(3)
-                        .foregroundStyle(Color(red: 0.42, green: 0.34, blue: 0.27).opacity(0.45))
-                    Rectangle()
-                        .fill(Color(red: 0.42, green: 0.34, blue: 0.27).opacity(0.18))
-                        .frame(width: 56, height: 0.75)
-                }
-                .frame(width: layout.pageSize.width, height: layout.pageSize.height)
-
-                placeholderContent
-                    .frame(width: layout.pageSize.width, height: layout.pageSize.height)
-            }
-        } else {
-            placeholderContent
-                .frame(width: layout.pageSize.width, height: layout.pageSize.height)
-        }
-    }
-}
-
-// MARK: - Subcomponents
-
-private enum PageEdgeSide {
-    case left
-    case right
-}
-
-/// Copertina rigida scura in stile tela/pelle rilegata, leggermente sporgente sotto le pagine.
-private struct HardcoverBackground: View {
-    let showSpread: Bool
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            // Copertina rigida scura in cuoio con angoli in ottone
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(
                     LinearGradient(
                         colors: [
-                            Color(red: 0.20, green: 0.155, blue: 0.13),
-                            Color(red: 0.145, green: 0.11, blue: 0.092),
-                            Color(red: 0.18, green: 0.14, blue: 0.115)
+                            Color(red: 0.20, green: 0.14, blue: 0.115),
+                            Color(red: 0.125, green: 0.085, blue: 0.07),
+                            Color(red: 0.175, green: 0.12, blue: 0.095)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
-
-            // Rilievo sottile del dorso centrale
-            if showSpread {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0.44),
-                        .init(color: .black.opacity(0.32), location: 0.485),
-                        .init(color: .white.opacity(0.05), location: 0.50),
-                        .init(color: .black.opacity(0.32), location: 0.515),
-                        .init(color: .clear, location: 0.56)
-                    ],
-                    startPoint: .leading,
-                    endPoint: .trailing
+                .frame(width: totalW, height: totalH)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(ScriptoriumPalette.antiqueGold.opacity(0.24), lineWidth: 0.75)
+                        .padding(4.5)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            }
+                .shadow(color: Color.black.opacity(0.62), radius: 32, x: 0, y: 22)
 
-            // Bordo interno lucido come rilegatura rigida
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(
+            // Pagine in pergamena con Ex Libris
+            ZStack {
+                ScriptoriumPalette.parchmentLight
+
+                if showSpread {
+                    HStack(spacing: 0) {
+                        exLibrisLeftPage
+                            .frame(width: pageW, height: pageH)
+                        exLibrisRightPage
+                            .frame(width: pageW, height: pageH)
+                    }
+                } else {
+                    exLibrisRightPage
+                        .frame(width: pageW, height: pageH)
+                }
+
+                // Patina pergamena calda
+                RadialGradient(
+                    colors: [
+                        Color.white.opacity(0.14),
+                        ScriptoriumPalette.parchmentWarm.opacity(0.38)
+                    ],
+                    center: .center,
+                    startRadius: 70,
+                    endRadius: 560
+                )
+                .blendMode(.multiply)
+                .allowsHitTesting(false)
+
+                if showSpread {
                     LinearGradient(
-                        colors: [
-                            Color.white.opacity(0.14),
-                            Color.black.opacity(0.35)
+                        stops: [
+                            .init(color: .clear, location: 0.36),
+                            .init(color: .black.opacity(0.10), location: 0.48),
+                            .init(color: .black.opacity(0.34), location: 0.50),
+                            .init(color: .black.opacity(0.10), location: 0.52),
+                            .init(color: .clear, location: 0.64)
                         ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 1
-                )
-
-            // Leggera cornice interna incisa
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.045), lineWidth: 0.75)
-                .padding(4)
-        }
-    }
-}
-
-/// Blocco di pagine laterali simulato con righe verticali sottili.
-private struct PageEdgeStackView: View {
-    let side: PageEdgeSide
-    let thickness: CGFloat
-
-    var body: some View {
-        ZStack {
-            // Base avorio del taglio pagine
-            LinearGradient(
-                colors: side == .left
-                    ? [
-                        Color(red: 0.80, green: 0.76, blue: 0.68),
-                        Color(red: 0.91, green: 0.87, blue: 0.79),
-                        Color(red: 0.95, green: 0.92, blue: 0.85)
-                    ]
-                    : [
-                        Color(red: 0.95, green: 0.92, blue: 0.85),
-                        Color(red: 0.91, green: 0.87, blue: 0.79),
-                        Color(red: 0.80, green: 0.76, blue: 0.68)
-                    ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-
-            // Righe verticali sottili per simulare i singoli fogli impilati
-            Canvas { context, size in
-                let step: CGFloat = 1.65
-                var x: CGFloat = 0.8
-                var index = 0
-                while x < size.width {
-                    let isDarker = (index % 2 == 0)
-                    let opacity = isDarker ? 0.22 : 0.09
-                    let color = Color(red: 0.38, green: 0.31, blue: 0.22).opacity(opacity)
-
-                    var path = Path()
-                    path.move(to: CGPoint(x: x, y: 0))
-                    path.addLine(to: CGPoint(x: x, y: size.height))
-                    context.stroke(path, with: .color(color), lineWidth: 0.55)
-
-                    x += step
-                    index += 1
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .allowsHitTesting(false)
                 }
             }
-
-            // Ombra leggera verso la copertina superiore/inferiore
-            LinearGradient(
-                stops: [
-                    .init(color: .black.opacity(0.16), location: 0.0),
-                    .init(color: .clear, location: 0.05),
-                    .init(color: .clear, location: 0.95),
-                    .init(color: .black.opacity(0.18), location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
-        .frame(width: thickness)
-        .clipShape(
-            UnevenRoundedRectangle(
-                topLeadingRadius: side == .left ? 2 : 0,
-                bottomLeadingRadius: side == .left ? 2 : 0,
-                bottomTrailingRadius: side == .right ? 2 : 0,
-                topTrailingRadius: side == .right ? 2 : 0
-            )
-        )
-    }
-}
-
-/// Overlay carta calda/ingiallita applicato sopra le pagine con `.blendMode(.multiply)`.
-private struct WarmPaperOverlay: View {
-    var body: some View {
-        ZStack {
-            // Tinta calda di base
-            Color(red: 0.985, green: 0.955, blue: 0.885)
-
-            // Vignettatura ambrata molto morbida lungo i bordi esterni
-            RadialGradient(
-                colors: [
-                    Color.white.opacity(0.15),
-                    Color(red: 0.94, green: 0.88, blue: 0.77).opacity(0.32)
-                ],
-                center: .center,
-                startRadius: 80,
-                endRadius: 560
-            )
-        }
-        .blendMode(.multiply)
-    }
-}
-
-/// Ombra morbida nella piega centrale (gutter) tra le due pagine dello spread.
-private struct GutterShadowOverlay: View {
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0.36),
-                    .init(color: .white.opacity(0.12), location: 0.43),
-                    .init(color: .black.opacity(0.05), location: 0.465),
-                    .init(color: .black.opacity(0.14), location: 0.488),
-                    .init(color: .black.opacity(0.30), location: 0.50),
-                    .init(color: .black.opacity(0.14), location: 0.512),
-                    .init(color: .black.opacity(0.05), location: 0.535),
-                    .init(color: .white.opacity(0.12), location: 0.57),
-                    .init(color: .clear, location: 0.64)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-
-            // Linea finissima di cucitura nel centro
-            Rectangle()
-                .fill(Color.black.opacity(0.22))
-                .frame(width: 0.8)
+            .frame(width: pageW * factor, height: pageH)
+            .clipShape(RoundedRectangle(cornerRadius: 2.5, style: .continuous))
         }
     }
-}
 
-/// Leggera ombra sul lato sinistro per la visualizzazione a pagina singola.
-private struct SinglePageBindingShadow: View {
-    var body: some View {
-        LinearGradient(
-            stops: [
-                .init(color: .black.opacity(0.18), location: 0.0),
-                .init(color: .black.opacity(0.06), location: 0.04),
-                .init(color: .white.opacity(0.08), location: 0.08),
-                .init(color: .clear, location: 0.14)
-            ],
-            startPoint: .leading,
-            endPoint: .trailing
-        )
+    private var exLibrisLeftPage: some View {
+        VStack(spacing: 12) {
+            Text("EX LIBRIS")
+                .font(.system(size: 11.5, weight: .semibold, design: .serif))
+                .tracking(3.6)
+                .foregroundStyle(ScriptoriumPalette.parchmentInkMuted.opacity(0.62))
+
+            ScriptoriumOrnamentRule(width: 72, color: ScriptoriumPalette.antiqueGold.opacity(0.5))
+
+            Text("Nulla dies sine linea")
+                .font(.system(size: 11.5, design: .serif).italic())
+                .foregroundStyle(ScriptoriumPalette.parchmentInkMuted.opacity(0.48))
+        }
+    }
+
+    private var exLibrisRightPage: some View {
+        VStack(spacing: 16) {
+            ScriptoriumOrnamentRule(width: 84, color: ScriptoriumPalette.antiqueGold.opacity(0.65))
+
+            Text("Scriptorium")
+                .font(.system(size: 28, weight: .medium, design: .serif))
+                .foregroundStyle(ScriptoriumPalette.parchmentInk)
+
+            Text("Apri un volume in PDF sullo scrittoio\nper iniziare la lettura e le glosse.")
+                .font(.system(size: 13, design: .serif))
+                .multilineTextAlignment(.center)
+                .foregroundStyle(ScriptoriumPalette.parchmentInkMuted.opacity(0.82))
+
+            ScriptoriumOrnamentRule(width: 58, color: ScriptoriumPalette.antiqueGold.opacity(0.42))
+
+            VStack(spacing: 10) {
+                if let onOpenPDF {
+                    Button(action: onOpenPDF) {
+                        HStack(spacing: 7) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 12.5, weight: .medium))
+                            Text("Apri un PDF")
+                                .font(.system(size: 13, weight: .medium, design: .serif))
+                        }
+                        .foregroundStyle(ScriptoriumPalette.parchmentLight)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [ScriptoriumPalette.waxCrimson, ScriptoriumPalette.waxDeep],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(ScriptoriumPalette.antiqueGold.opacity(0.45), lineWidth: 0.7)
+                        )
+                        .shadow(color: .black.opacity(0.22), radius: 5, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let onOpenLibrary {
+                    Button(action: onOpenLibrary) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "books.vertical")
+                                .font(.system(size: 12, weight: .medium))
+                            Text(
+                                state.libraryEntries.isEmpty
+                                    ? "Apri la libreria"
+                                    : "Apri la libreria (\(state.libraryEntries.count))"
+                            )
+                            .font(.system(size: 12.5, weight: .medium, design: .serif))
+                        }
+                        .foregroundStyle(ScriptoriumPalette.parchmentInk)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .strokeBorder(ScriptoriumPalette.parchmentInkMuted.opacity(0.35), lineWidth: 0.8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.top, 4)
+        }
+        .padding(24)
     }
 }
 
-/// Piccola fettuccia segnalibro in seta bordeaux che spunta dal bordo superiore.
+/// Fettuccia segnalibro in seta bordeaux con sottile impuntura dorata.
 private struct BookmarkRibbonView: View {
     var body: some View {
         BookmarkRibbonShape()
             .fill(
                 LinearGradient(
                     colors: [
-                        Color(red: 0.64, green: 0.14, blue: 0.17),
-                        Color(red: 0.48, green: 0.09, blue: 0.12)
+                        ScriptoriumPalette.waxCrimson,
+                        ScriptoriumPalette.waxDeep
                     ],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
             )
-            .frame(width: 16, height: 42)
-            .shadow(color: Color.black.opacity(0.28), radius: 3, x: 0, y: 2)
+            .overlay(
+                BookmarkRibbonShape()
+                    .stroke(ScriptoriumPalette.antiqueGold.opacity(0.45), lineWidth: 0.6)
+                    .padding(.horizontal, 2)
+            )
+            .frame(width: 17, height: 46)
+            .shadow(color: Color.black.opacity(0.36), radius: 4, x: 0, y: 3)
     }
 }
 

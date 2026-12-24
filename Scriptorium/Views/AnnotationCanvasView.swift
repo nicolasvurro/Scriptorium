@@ -26,28 +26,20 @@ struct AnnotationCanvasView: View {
 
     var body: some View {
         ZStack {
-            // Livello evidenziatori in multiply così il testo PDF resta sempre nitido
-            Canvas { context, size in
-                let strokes = state.strokes(for: pageIndex)
-                for stroke in strokes where stroke.tool.isHighlighter {
-                    draw(stroke, in: &context, size: size)
-                }
-                if let activeStroke, activeStroke.tool.isHighlighter {
-                    draw(activeStroke, in: &context, size: size)
-                }
+            // Superficie di hit-testing non nulla così AppKit/SwiftUI non lasciano passare i drag all'SCNView sottostante
+            if isInteractive {
+                Color.white.opacity(0.001)
+                    .overlay(
+                        Rectangle()
+                            .strokeBorder(ScriptoriumPalette.antiqueGold.opacity(0.22), lineWidth: 0.75)
+                    )
             }
-            .blendMode(.multiply)
-            .allowsHitTesting(false)
 
-            // Livello penna e matita sopra agli evidenziatori
+            // Tratto attivo in tempo reale (le annotazioni salvate sono già fuse in multiply nella texture 3D)
+            // Usa alpha traslucido nativo perché `.blendMode(.multiply)` sopra un `SCNView` Metal non si fonde su macOS.
             Canvas { context, size in
-                let strokes = state.strokes(for: pageIndex)
-                for stroke in strokes where !stroke.tool.isHighlighter {
-                    draw(stroke, in: &context, size: size)
-                }
-                if let activeStroke, !activeStroke.tool.isHighlighter {
-                    draw(activeStroke, in: &context, size: size)
-                }
+                guard let activeStroke else { return }
+                draw(activeStroke, in: &context, size: size)
             }
             .allowsHitTesting(false)
 

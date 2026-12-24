@@ -7,25 +7,35 @@
 
 import PDFKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @State private var readerState = ReaderState()
     @State private var isImporterPresented = false
+    @State private var isFolderImporterPresented = false
     @State private var errorMessage: String?
 
     var body: some View {
         ZStack {
-            // Sfondo scrivania con gradiente caldo
-            DeskBackground()
+            // Scrittoio in noce antico con lampada calda e sottomano in cuoio
+            ScriptoriumDeskBackground(isLampLit: readerState.isLampLit)
                 .ignoresSafeArea()
 
-            // Libro aperto centrato con spazio per le toolbar floating
-            BookSpreadView(state: readerState)
-                .padding(.horizontal, 28)
-                .padding(.top, 76)
-                .padding(.bottom, 84)
+            // Codice aperto sulla scrivania 3D a tutta finestra (nessun bordo tagliato)
+            BookSpreadView(
+                state: readerState,
+                onOpenPDF: {
+                    isImporterPresented = true
+                },
+                onOpenLibrary: {
+                    withAnimation(.easeInOut(duration: 0.28)) {
+                        readerState.isLibraryPresented = true
+                    }
+                }
+            )
+            .ignoresSafeArea()
 
-            // Barre floating superiore e inferiore
+            // Barre floating superiore e inferiore in vetro scuro con filo d'ottone
             VStack {
                 TopFloatingToolbar(
                     state: readerState,
@@ -43,20 +53,60 @@ struct ContentView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 18)
             }
+            .zIndex(5)
+
+            // Vera libreria in legno di noce con soli scaffali e volumi reali
+            if readerState.isLibraryPresented {
+                LibraryShelfView(
+                    state: readerState,
+                    onSelectBook: { entry in
+                        openBookSmoothly(entry)
+                    },
+                    onAddPDF: {
+                        isImporterPresented = true
+                    },
+                    onImportFolder: {
+                        isFolderImporterPresented = true
+                    },
+                    onError: { message in
+                        errorMessage = message
+                    }
+                )
+                .fileImporter(
+                    isPresented: $isFolderImporterPresented,
+                    allowedContentTypes: [.folder],
+                    allowsMultipleSelection: false
+                ) { result in
+                    switch result {
+                    case .success(let urls):
+                        guard let url = urls.first else { return }
+                        do {
+                            try readerState.importFolderAsShelf(from: url)
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    case .failure(let error):
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                .transition(.opacity)
+                .zIndex(10)
+            }
         }
+        .animation(.easeInOut(duration: 0.36), value: readerState.isLibraryPresented)
         #if os(macOS)
-        .frame(minWidth: 720, minHeight: 500)
+        .frame(minWidth: 740, minHeight: 520)
         #endif
         .background {
             // Scorciatoie da tastiera discrete per macOS e iPadOS
             Group {
                 Button("Pagina precedente") {
-                    readerState.goToPrevious()
+                    readerState.requestPageTurn(.backward)
                 }
                 .keyboardShortcut(.leftArrow, modifiers: [])
 
                 Button("Pagina successiva") {
-                    readerState.goToNext()
+                    readerState.requestPageTurn(.forward)
                 }
                 .keyboardShortcut(.rightArrow, modifiers: [])
 
@@ -64,6 +114,13 @@ struct ContentView: View {
                     isImporterPresented = true
                 }
                 .keyboardShortcut("o", modifiers: .command)
+
+                Button("Apri libreria") {
+                    withAnimation(.easeInOut(duration: 0.28)) {
+                        readerState.isLibraryPresented.toggle()
+                    }
+                }
+                .keyboardShortcut("l", modifiers: .command)
 
                 Button("Annulla annotazione") {
                     readerState.undoAnnotation()
@@ -74,6 +131,21 @@ struct ContentView: View {
                     readerState.redoAnnotation()
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
+
+                Button("Aumenta zoom") {
+                    readerState.zoomIn()
+                }
+                .keyboardShortcut("+", modifiers: .command)
+
+                Button("Riduci zoom") {
+                    readerState.zoomOut()
+                }
+                .keyboardShortcut("-", modifiers: .command)
+
+                Button("Ripristina zoom") {
+                    readerState.resetZoom()
+                }
+                .keyboardShortcut("0", modifiers: .command)
             }
             .labelsHidden()
             .opacity(0)
@@ -105,43 +177,14 @@ struct ContentView: View {
             Text(errorMessage ?? "")
         }
     }
-}
 
-/// Sfondo scrivania caldo con illuminazione centrale e vignettatura morbida.
-private struct DeskBackground: View {
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.89, green: 0.84, blue: 0.77),
-                    Color(red: 0.81, green: 0.73, blue: 0.63),
-                    Color(red: 0.70, green: 0.60, blue: 0.49)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-
-            // Alone di luce calda dall'alto per richiamare una lampada da scrivania
-            RadialGradient(
-                colors: [
-                    Color(red: 0.99, green: 0.95, blue: 0.87).opacity(0.45),
-                    Color.clear
-                ],
-                center: UnitPoint(x: 0.5, y: 0.36),
-                startRadius: 40,
-                endRadius: 680
-            )
-
-            // Leggera vignettatura periferica calda
-            RadialGradient(
-                colors: [
-                    Color.clear,
-                    Color(red: 0.30, green: 0.21, blue: 0.14).opacity(0.24)
-                ],
-                center: .center,
-                startRadius: 240,
-                endRadius: 900
-            )
+    private func openBookSmoothly(_ entry: LibraryEntry) {
+        do {
+            try withAnimation(.easeInOut(duration: 0.36)) {
+                try readerState.openLibraryEntry(entry)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }
