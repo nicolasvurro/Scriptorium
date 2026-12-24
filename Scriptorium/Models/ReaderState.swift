@@ -82,8 +82,23 @@ final class ReaderState {
     var readingMinutes: Int = 0
     var selectedTool: AnnotationTool = .none
 
+    /// Annotazioni vettoriali salvate in memoria, indicizzate per numero di pagina (0-based).
+    var annotationsByPage: [Int: [AnnotationStroke]] = [:]
+
+    /// Chiave stabile del documento corrente per la persistenza locale.
+    private(set) var currentDocumentKey: String?
+    private let annotationStore: AnnotationStore
+
+    /// Cronologia undo/redo per le annotazioni.
+    private var undoStack: [AnnotationUndoAction] = []
+    private var redoStack: [AnnotationUndoAction] = []
+
     /// Sincronizzato con il layout effettivo di `BookSpreadView`.
     var isTwoPageMode: Bool = true
+
+    init(annotationStore: AnnotationStore = AnnotationStore()) {
+        self.annotationStore = annotationStore
+    }
 
     /// Numero totale di pagine nel documento corrente.
     var pageCount: Int {
@@ -218,17 +233,126 @@ final class ReaderState {
         }
 
         let title = url.deletingPathExtension().lastPathComponent
-        loadDocument(document, title: title.isEmpty ? "Documento PDF" : title)
+        loadDocument(document, title: title.isEmpty ? "Documento PDF" : title, sourceURL: url)
     }
 
-    /// Imposta un `PDFDocument` già aperto e azzera lo stato della sessione.
-    func loadDocument(_ document: PDFDocument, title: String) {
+    /// Imposta un `PDFDocument` già aperto, azzera la sessione e ripristina eventuali annotazioni salvate.
+    func loadDocument(_ document: PDFDocument, title: String, sourceURL: URL? = nil) {
+        let key = AnnotationStore.documentKey(for: document, title: title, sourceURL: sourceURL)
+
         pdfDocument = document
         documentTitle = title
+        currentDocumentKey = key
         currentSpreadIndex = 0
         bookmarks.removeAll()
+        annotationsByPage = annotationStore.load(documentKey: key)
+        undoStack.removeAll()
+        redoStack.removeAll()
         readingMinutes = 0
         selectedTool = .none
+    }
+
+    // MARK: - Annotazioni e Undo/Redo
+
+    var canUndoAnnotation: Bool {
+        !undoStack.isEmpty
+    }
+
+    var canRedoAnnotation: Bool {
+        !redoStack.isEmpty
+    }
+
+    var hasAnnotations: Bool {
+        annotationsByPage.values.contains { !$0.isEmpty }
+    }
+
+    func strokes(for pageIndex: Int) -> [AnnotationStroke] {
+        annotationsByPage[pageIndex] ?? []
+    }
+
+    func addStroke(_ stroke: AnnotationStroke, on pageIndex: Int) {
+        guard !stroke.points.isEmpty else { return }
+        annotationsByPage[pageIndex, default: []].append(stroke)
+        undoStack.append(.addStroke(pageIndex: pageIndex, stroke: stroke))
+        redoStack.removeAll()
+        persistAnnotations()
+    }
+
+    /// Rimuove i tratti toccati dalla gomma durante un trascinamento.
+    /// Restituisce `true` se almeno un tratto è stato rimosso.
+    @discardableResult
+    func eraseStrokes(
+        near normalizedPoint: NormalizedPoint,
+        on pageIndex: Int,
+        radius: Double = 0.022
+    ) -> Bool {
+        guard let pageStrokes = annotationsByPage[pageIndex], !pageStrokes.isEmpty else {
+            return false
+        }
+
+        let kept = pageStrokes.filter { !$0.hits(point: normalizedPoint, radius: radius) }
+        guard kept.count != pageStrokes.count else {
+            return false
+        }
+
+        annotationsByPage[pageIndex] = kept.isEmpty ? nil : kept
+        return true
+    }
+
+    /// Registra nella cronologia undo una cancellazione completata preservando l'ordine esatto dei tratti.
+    func commitEraseSnapshot(on pageIndex: Int, before: [AnnotationStroke]) {
+        let after = annotationsByPage[pageIndex] ?? []
+        guard before != after else { return }
+        undoStack.append(.replacePageStrokes(pageIndex: pageIndex, before: before, after: after))
+        redoStack.removeAll()
+        persistAnnotations()
+    }
+
+    func undoAnnotation() {
+        guard let action = undoStack.popLast() else { return }
+
+        switch action {
+        case let .addStroke(pageIndex, stroke):
+            if var pageStrokes = annotationsByPage[pageIndex] {
+                pageStrokes.removeAll { $0.id == stroke.id }
+                annotationsByPage[pageIndex] = pageStrokes.isEmpty ? nil : pageStrokes
+            }
+        case let .replacePageStrokes(pageIndex, before, _):
+            annotationsByPage[pageIndex] = before.isEmpty ? nil : before
+        }
+
+        redoStack.append(action)
+        persistAnnotations()
+    }
+
+    func redoAnnotation() {
+        guard let action = redoStack.popLast() else { return }
+
+        switch action {
+        case let .addStroke(pageIndex, stroke):
+            annotationsByPage[pageIndex, default: []].append(stroke)
+        case let .replacePageStrokes(pageIndex, _, after):
+            annotationsByPage[pageIndex] = after.isEmpty ? nil : after
+        }
+
+        undoStack.append(action)
+        persistAnnotations()
+    }
+
+    /// Genera una copia del PDF corrente con i tratti incorporati come `PDFAnnotation` di tipo `.ink`.
+    func exportAnnotatedPDF() throws -> Data {
+        guard let pdfDocument else {
+            throw AnnotationExportError.noDocument
+        }
+        return try PDFAnnotationExporter.exportData(
+            document: pdfDocument,
+            annotationsByPage: annotationsByPage
+        )
+    }
+
+    private func persistAnnotations() {
+        guard let currentDocumentKey else { return }
+        try? annotationStore.save(annotationsByPage, for: currentDocumentKey)
     }
 
     /// Avanza il timer di lettura di 1 minuto quando il documento è aperto.
