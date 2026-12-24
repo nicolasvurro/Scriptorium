@@ -16,8 +16,21 @@ struct ScriptoriumTests {
 
     private func makeIsolatedStore() -> AnnotationStore {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ScriptoriumTests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ScriptoriumTests-Annotations-\(UUID().uuidString)", isDirectory: true)
         return AnnotationStore(directoryURL: dir)
+    }
+
+    private func makeIsolatedLibrary() -> LibraryStore {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ScriptoriumTests-Library-\(UUID().uuidString)", isDirectory: true)
+        return LibraryStore(directoryURL: dir)
+    }
+
+    private func makeState() -> ReaderState {
+        ReaderState(
+            annotationStore: makeIsolatedStore(),
+            libraryStore: makeIsolatedLibrary()
+        )
     }
 
     @Test func normalizedPointClampsToUnitSquare() {
@@ -43,7 +56,7 @@ struct ScriptoriumTests {
     }
 
     @Test func addUndoRedoStroke() {
-        let state = ReaderState(annotationStore: makeIsolatedStore())
+        let state = makeState()
         let stroke = AnnotationStroke(
             tool: .highlighterYellow,
             points: [NormalizedPoint(x: 0.2, y: 0.3), NormalizedPoint(x: 0.6, y: 0.3)]
@@ -64,7 +77,7 @@ struct ScriptoriumTests {
     }
 
     @Test func eraseSnapshotPreservesOriginalStrokeOrderOnUndo() {
-        let state = ReaderState(annotationStore: makeIsolatedStore())
+        let state = makeState()
         let first = AnnotationStroke(tool: .pen, points: [NormalizedPoint(x: 0.1, y: 0.1), NormalizedPoint(x: 0.2, y: 0.1)])
         let second = AnnotationStroke(tool: .pencil, points: [NormalizedPoint(x: 0.1, y: 0.2), NormalizedPoint(x: 0.2, y: 0.2)])
         let third = AnnotationStroke(tool: .highlighterPink, points: [NormalizedPoint(x: 0.1, y: 0.3), NormalizedPoint(x: 0.2, y: 0.3)])
@@ -88,7 +101,7 @@ struct ScriptoriumTests {
     }
 
     @Test func loadingNewDocumentClearsInMemoryHistory() {
-        let state = ReaderState(annotationStore: makeIsolatedStore())
+        let state = makeState()
         let stroke = AnnotationStroke(tool: .pen, points: [NormalizedPoint(x: 0.4, y: 0.4)])
         state.addStroke(stroke, on: 0)
         #expect(state.canUndoAnnotation)
@@ -110,7 +123,10 @@ struct ScriptoriumTests {
         document.insert(PDFPage(), at: 0)
         document.insert(PDFPage(), at: 1)
 
-        let sessionA = ReaderState(annotationStore: store)
+        let library = makeIsolatedLibrary()
+        defer { try? FileManager.default.removeItem(at: library.directoryURL) }
+
+        let sessionA = ReaderState(annotationStore: store, libraryStore: library)
         sessionA.loadDocument(document, title: "Dante")
 
         let stroke = AnnotationStroke(
@@ -120,16 +136,51 @@ struct ScriptoriumTests {
         sessionA.addStroke(stroke, on: 1)
 
         // Riaprendo lo stesso PDF in una nuova istanza le annotazioni vengono ripristinate
-        let sessionB = ReaderState(annotationStore: store)
+        let sessionB = ReaderState(annotationStore: store, libraryStore: library)
         sessionB.loadDocument(document, title: "Dante")
         #expect(sessionB.strokes(for: 1) == [stroke])
         #expect(sessionB.strokes(for: 0).isEmpty)
 
         // Annullando tutti i tratti il file sidecar viene pulito
         sessionA.undoAnnotation()
-        let sessionC = ReaderState(annotationStore: store)
+        let sessionC = ReaderState(annotationStore: store, libraryStore: library)
         sessionC.loadDocument(document, title: "Dante")
         #expect(sessionC.annotationsByPage.isEmpty)
+    }
+
+    @Test func libraryStorePersistsAndRestoresProgressAndBookmarks() throws {
+        let annotations = makeIsolatedStore()
+        let library = makeIsolatedLibrary()
+        defer {
+            try? FileManager.default.removeItem(at: annotations.directoryURL)
+            try? FileManager.default.removeItem(at: library.directoryURL)
+        }
+
+        let document = PDFDocument()
+        for index in 0..<6 {
+            document.insert(PDFPage(), at: index)
+        }
+
+        let sessionA = ReaderState(annotationStore: annotations, libraryStore: library)
+        sessionA.loadDocument(document, title: "De Architectura", registerInLibrary: true)
+        #expect(sessionA.libraryEntries.count == 1)
+
+        sessionA.goToNext()
+        sessionA.toggleBookmark()
+        #expect(sessionA.currentSpreadIndex == 1)
+        #expect(sessionA.isCurrentSpreadBookmarked)
+
+        let entry = try #require(sessionA.libraryEntries.first)
+
+        // Nuova sessione: riaprendo il volume dallo scaffale riprende pagina e segnalibri
+        let sessionB = ReaderState(annotationStore: annotations, libraryStore: library)
+        #expect(sessionB.libraryEntries.count == 1)
+        try sessionB.openLibraryEntry(entry)
+        #expect(sessionB.currentSpreadIndex == 1)
+        #expect(sessionB.isCurrentSpreadBookmarked)
+
+        sessionB.removeLibraryEntry(entry)
+        #expect(sessionB.libraryEntries.isEmpty)
     }
 
     @Test func pdfExporterEmbedsInkWithoutMutatingOriginalDocument() throws {
@@ -181,5 +232,29 @@ struct ScriptoriumTests {
         #expect(abs(topLeft.y - size.height) < 0.01)
         #expect(abs(bottomRight.x - size.width) < 0.01)
         #expect(abs(bottomRight.y - 0) < 0.01)
+    }
+
+    @Test func pageTurnRequestAndCommitFlow() {
+        let state = makeState()
+        let document = PDFDocument()
+        for index in 0..<6 {
+            document.insert(PDFPage(), at: index)
+        }
+        state.loadDocument(document, title: "Codex")
+
+        // Non è possibile tornare indietro dalla prima pagina
+        #expect(state.targetSpreadIndex(for: .backward) == nil)
+        #expect(state.targetSpreadIndex(for: .forward) == 1)
+
+        // requestPageTurn non cambia ancora la pagina finché la vista non conferma l'atterraggio
+        state.requestPageTurn(.forward)
+        #expect(state.turnRequestID == 1)
+        #expect(state.requestedTurnDirection == .forward)
+        #expect(state.currentSpreadIndex == 0)
+
+        state.commitTurn(to: 1, direction: .forward)
+        #expect(state.currentSpreadIndex == 1)
+        #expect(state.targetSpreadIndex(for: .backward) == 0)
+        #expect(state.targetSpreadIndex(for: .forward) == 2)
     }
 }

@@ -12,20 +12,31 @@ struct ContentView: View {
     @State private var readerState = ReaderState()
     @State private var isImporterPresented = false
     @State private var errorMessage: String?
+    @State private var openingRequest: BookOpeningRequest?
 
     var body: some View {
         ZStack {
-            // Sfondo scrivania con gradiente caldo
-            DeskBackground()
+            // Scrittoio in noce antico con lampada calda e sottomano in cuoio
+            ScriptoriumDeskBackground(isLampLit: readerState.isLampLit)
                 .ignoresSafeArea()
 
-            // Libro aperto centrato con spazio per le toolbar floating
-            BookSpreadView(state: readerState)
-                .padding(.horizontal, 28)
-                .padding(.top, 76)
-                .padding(.bottom, 84)
+            // Codice aperto centrato sullo scrittoio
+            BookSpreadView(
+                state: readerState,
+                onOpenPDF: {
+                    isImporterPresented = true
+                },
+                onOpenLibrary: {
+                    withAnimation(.easeInOut(duration: 0.28)) {
+                        readerState.isLibraryPresented = true
+                    }
+                }
+            )
+            .padding(.horizontal, 30)
+            .padding(.top, 78)
+            .padding(.bottom, 86)
 
-            // Barre floating superiore e inferiore
+            // Barre floating superiore e inferiore in vetro scuro con filo d'ottone
             VStack {
                 TopFloatingToolbar(
                     state: readerState,
@@ -43,20 +54,54 @@ struct ContentView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 18)
             }
+
+            // Vera libreria in legno di noce con dorsi verticali e lampada a olio
+            if readerState.isLibraryPresented {
+                LibraryShelfView(
+                    state: readerState,
+                    onSelectBook: { entry in
+                        openBookWithAnimation(entry)
+                    },
+                    onAddPDF: {
+                        isImporterPresented = true
+                    },
+                    onError: { message in
+                        errorMessage = message
+                    }
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                .zIndex(10)
+            }
+
+            // Animazione fisica del libro estratto dalla libreria che si apre sullo scrittoio
+            if let request = openingRequest {
+                BookOpeningOverlay(
+                    request: request,
+                    isLampLit: readerState.isLampLit,
+                    onComplete: {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            openingRequest = nil
+                        }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(20)
+            }
         }
+        .animation(.easeInOut(duration: 0.28), value: readerState.isLibraryPresented)
         #if os(macOS)
-        .frame(minWidth: 720, minHeight: 500)
+        .frame(minWidth: 740, minHeight: 520)
         #endif
         .background {
             // Scorciatoie da tastiera discrete per macOS e iPadOS
             Group {
                 Button("Pagina precedente") {
-                    readerState.goToPrevious()
+                    readerState.requestPageTurn(.backward)
                 }
                 .keyboardShortcut(.leftArrow, modifiers: [])
 
                 Button("Pagina successiva") {
-                    readerState.goToNext()
+                    readerState.requestPageTurn(.forward)
                 }
                 .keyboardShortcut(.rightArrow, modifiers: [])
 
@@ -64,6 +109,13 @@ struct ContentView: View {
                     isImporterPresented = true
                 }
                 .keyboardShortcut("o", modifiers: .command)
+
+                Button("Apri libreria") {
+                    withAnimation(.easeInOut(duration: 0.28)) {
+                        readerState.isLibraryPresented.toggle()
+                    }
+                }
+                .keyboardShortcut("l", modifiers: .command)
 
                 Button("Annulla annotazione") {
                     readerState.undoAnnotation()
@@ -105,43 +157,17 @@ struct ContentView: View {
             Text(errorMessage ?? "")
         }
     }
-}
 
-/// Sfondo scrivania caldo con illuminazione centrale e vignettatura morbida.
-private struct DeskBackground: View {
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.89, green: 0.84, blue: 0.77),
-                    Color(red: 0.81, green: 0.73, blue: 0.63),
-                    Color(red: 0.70, green: 0.60, blue: 0.49)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
+    private func openBookWithAnimation(_ entry: LibraryEntry) {
+        do {
+            try readerState.openLibraryEntry(entry)
+            openingRequest = BookOpeningRequest(
+                entry: entry,
+                pdfURL: readerState.libraryFileURL(for: entry),
+                targetSpreadIndex: readerState.currentSpreadIndex
             )
-
-            // Alone di luce calda dall'alto per richiamare una lampada da scrivania
-            RadialGradient(
-                colors: [
-                    Color(red: 0.99, green: 0.95, blue: 0.87).opacity(0.45),
-                    Color.clear
-                ],
-                center: UnitPoint(x: 0.5, y: 0.36),
-                startRadius: 40,
-                endRadius: 680
-            )
-
-            // Leggera vignettatura periferica calda
-            RadialGradient(
-                colors: [
-                    Color.clear,
-                    Color(red: 0.30, green: 0.21, blue: 0.14).opacity(0.24)
-                ],
-                center: .center,
-                startRadius: 240,
-                endRadius: 900
-            )
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

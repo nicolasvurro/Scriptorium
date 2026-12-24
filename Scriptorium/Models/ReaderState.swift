@@ -8,6 +8,12 @@ import Observation
 import PDFKit
 import SwiftUI
 
+/// Direzione dello sfoglio per l'animazione fisica della pagina.
+enum PageTurnDirection: Sendable {
+    case forward
+    case backward
+}
+
 /// Strumenti di annotazione disponibili nella toolbar inferiore.
 enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
     case none
@@ -85,9 +91,24 @@ final class ReaderState {
     /// Annotazioni vettoriali salvate in memoria, indicizzate per numero di pagina (0-based).
     var annotationsByPage: [Int: [AnnotationStroke]] = [:]
 
+    /// Volumi custoditi nello scaffale dello Scriptorium.
+    var libraryEntries: [LibraryEntry] = []
+    var isLibraryPresented: Bool = false
+    /// Controlla la lampada a olio sullo scrittoio e nello scaffale.
+    var isLampLit: Bool = true
+
+    /// Informazioni sull'ultimo sfoglio per guidare l'animazione 3D in `BookSpreadView`.
+    private(set) var lastTurnDirection: PageTurnDirection = .forward
+    private(set) var turnAnimationID: Int = 0
+    /// Richieste esplicite di sfoglio (toolbar / tastiera) intercettate da `BookSpreadView`
+    /// così la pagina può animarsi fisicamente prima di confermare `currentSpreadIndex`.
+    private(set) var requestedTurnDirection: PageTurnDirection = .forward
+    private(set) var turnRequestID: Int = 0
+
     /// Chiave stabile del documento corrente per la persistenza locale.
     private(set) var currentDocumentKey: String?
     private let annotationStore: AnnotationStore
+    private let libraryStore: LibraryStore
 
     /// Cronologia undo/redo per le annotazioni.
     private var undoStack: [AnnotationUndoAction] = []
@@ -96,8 +117,13 @@ final class ReaderState {
     /// Sincronizzato con il layout effettivo di `BookSpreadView`.
     var isTwoPageMode: Bool = true
 
-    init(annotationStore: AnnotationStore = AnnotationStore()) {
+    init(
+        annotationStore: AnnotationStore = AnnotationStore(),
+        libraryStore: LibraryStore = LibraryStore()
+    ) {
         self.annotationStore = annotationStore
+        self.libraryStore = libraryStore
+        self.libraryEntries = libraryStore.loadEntries()
     }
 
     /// Numero totale di pagine nel documento corrente.
@@ -187,12 +213,43 @@ final class ReaderState {
 
     func goToPrevious() {
         guard canGoBackward else { return }
+        lastTurnDirection = .backward
+        turnAnimationID += 1
         currentSpreadIndex -= 1
+        persistReadingProgress()
     }
 
     func goToNext() {
         guard canGoForward else { return }
+        lastTurnDirection = .forward
+        turnAnimationID += 1
         currentSpreadIndex += 1
+        persistReadingProgress()
+    }
+
+    /// Restituisce l'indice di spread di destinazione (se esiste) per la direzione richiesta.
+    func targetSpreadIndex(for direction: PageTurnDirection, from spreadIndex: Int? = nil) -> Int? {
+        guard hasDocument else { return nil }
+        let base = spreadIndex ?? currentSpreadIndex
+        let candidate = direction == .forward ? base + 1 : base - 1
+        guard candidate >= 0, candidate <= maxSpreadIndex else { return nil }
+        return candidate
+    }
+
+    /// Richiede uno sfoglio animato fisico (intercettato da `BookSpreadView`).
+    func requestPageTurn(_ direction: PageTurnDirection) {
+        guard targetSpreadIndex(for: direction) != nil else { return }
+        requestedTurnDirection = direction
+        turnRequestID += 1
+    }
+
+    /// Conferma uno sfoglio completato (interattivo o animato) aggiornando posizione e libreria.
+    func commitTurn(to newSpreadIndex: Int, direction: PageTurnDirection) {
+        let clamped = min(max(newSpreadIndex, 0), maxSpreadIndex)
+        guard clamped != currentSpreadIndex else { return }
+        lastTurnDirection = direction
+        currentSpreadIndex = clamped
+        persistReadingProgress()
     }
 
     func toggleBookmark() {
@@ -204,6 +261,7 @@ final class ReaderState {
         } else if let primaryIndex = leftPageIndex {
             bookmarks.insert(primaryIndex)
         }
+        persistReadingProgress()
     }
 
     /// Aggiorna la modalità doppia/singola preservando la pagina corrente.
@@ -233,23 +291,77 @@ final class ReaderState {
         }
 
         let title = url.deletingPathExtension().lastPathComponent
-        loadDocument(document, title: title.isEmpty ? "Documento PDF" : title, sourceURL: url)
+        loadDocument(
+            document,
+            title: title.isEmpty ? "Documento PDF" : title,
+            sourceURL: url,
+            registerInLibrary: true
+        )
     }
 
-    /// Imposta un `PDFDocument` già aperto, azzera la sessione e ripristina eventuali annotazioni salvate.
-    func loadDocument(_ document: PDFDocument, title: String, sourceURL: URL? = nil) {
-        let key = AnnotationStore.documentKey(for: document, title: title, sourceURL: sourceURL)
+    /// Apre un volume già custodito nello scaffale locale dello Scriptorium.
+    func openLibraryEntry(_ entry: LibraryEntry) throws {
+        let url = libraryStore.fileURL(for: entry)
+        guard let document = PDFDocument(url: url), document.pageCount > 0 else {
+            throw ReaderError.unreadablePDF
+        }
+        loadDocument(
+            document,
+            title: entry.title,
+            sourceURL: url,
+            registerInLibrary: true,
+            existingDocumentKey: entry.id
+        )
+        isLibraryPresented = false
+    }
+
+    func removeLibraryEntry(_ entry: LibraryEntry) {
+        try? libraryStore.removeEntry(id: entry.id)
+        libraryEntries = libraryStore.loadEntries()
+    }
+
+    /// URL locale della copia PDF salvata nello scaffale per renderizzarne la copertina reale.
+    func libraryFileURL(for entry: LibraryEntry) -> URL {
+        libraryStore.fileURL(for: entry)
+    }
+
+    /// Imposta un `PDFDocument` già aperto, azzera la sessione e ripristina segnalibri/posizione/annotazioni.
+    func loadDocument(
+        _ document: PDFDocument,
+        title: String,
+        sourceURL: URL? = nil,
+        registerInLibrary: Bool = false,
+        existingDocumentKey: String? = nil
+    ) {
+        let key = existingDocumentKey ?? AnnotationStore.documentKey(for: document, title: title, sourceURL: sourceURL)
+
+        var restoredSpread = 0
+        var restoredBookmarks: Set<Int> = []
+
+        if registerInLibrary,
+           let entry = try? libraryStore.upsertBook(
+               documentKey: key,
+               title: title,
+               document: document,
+               sourceURL: sourceURL
+           ) {
+            restoredSpread = entry.lastSpreadIndex
+            restoredBookmarks = Set(entry.bookmarks)
+            libraryEntries = libraryStore.loadEntries()
+        }
 
         pdfDocument = document
         documentTitle = title
         currentDocumentKey = key
-        currentSpreadIndex = 0
-        bookmarks.removeAll()
+        currentSpreadIndex = restoredSpread
+        clampSpreadIndex()
+        bookmarks = restoredBookmarks
         annotationsByPage = annotationStore.load(documentKey: key)
         undoStack.removeAll()
         redoStack.removeAll()
         readingMinutes = 0
         selectedTool = .none
+        isLibraryPresented = false
     }
 
     // MARK: - Annotazioni e Undo/Redo
@@ -353,6 +465,16 @@ final class ReaderState {
     private func persistAnnotations() {
         guard let currentDocumentKey else { return }
         try? annotationStore.save(annotationsByPage, for: currentDocumentKey)
+    }
+
+    private func persistReadingProgress() {
+        guard let currentDocumentKey else { return }
+        try? libraryStore.updateProgress(
+            documentKey: currentDocumentKey,
+            spreadIndex: currentSpreadIndex,
+            bookmarks: bookmarks
+        )
+        libraryEntries = libraryStore.loadEntries()
     }
 
     /// Avanza il timer di lettura di 1 minuto quando il documento è aperto.

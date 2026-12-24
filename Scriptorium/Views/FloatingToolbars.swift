@@ -6,30 +6,9 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Shared Pill Modifier
-
-private struct FloatingPillStyle: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
-            )
-            .shadow(color: Color.black.opacity(0.22), radius: 14, x: 0, y: 6)
-            .shadow(color: Color.black.opacity(0.10), radius: 2, x: 0, y: 1)
-    }
-}
-
-private extension View {
-    func floatingPillStyle() -> some View {
-        modifier(FloatingPillStyle())
-    }
-}
-
 // MARK: - Top Floating Toolbar
 
-/// Barra floating superiore: apri PDF, titolo, segnalibro, esporta PDF annotato e timer di lettura.
+/// Barra floating superiore in stile scriptorium: libreria, apri PDF, titolo, segnalibro, esporta e timer.
 struct TopFloatingToolbar: View {
     @Bindable var state: ReaderState
     @Binding var isImporterPresented: Bool
@@ -39,26 +18,42 @@ struct TopFloatingToolbar: View {
     @State private var exportedFile: ExportedPDFFile?
 
     var body: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.28)) {
+                    state.isLibraryPresented = true
+                }
+            } label: {
+                Label("Libreria", systemImage: "books.vertical")
+                    .labelStyle(.iconOnly)
+                    .font(.system(size: 14.5, weight: .medium))
+                    .foregroundStyle(ScriptoriumPalette.brassHighlight)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Apri lo scaffale dello Scriptorium (⌘L)")
+
             Button {
                 isImporterPresented = true
             } label: {
                 Label("Apri PDF", systemImage: "folder")
                     .labelStyle(.iconOnly)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 14.5, weight: .medium))
                     .frame(width: 30, height: 30)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .help("Apri un file PDF")
+            .help("Apri un file PDF (⌘O)")
 
             toolbarDivider
 
             Text(state.documentTitle)
                 .font(.system(size: 13.5, weight: .medium, design: .serif))
+                .foregroundStyle(Color(red: 0.97, green: 0.93, blue: 0.85))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(maxWidth: 280, alignment: .center)
+                .frame(maxWidth: 260, alignment: .center)
 
             toolbarDivider
 
@@ -66,50 +61,73 @@ struct TopFloatingToolbar: View {
                 state.toggleBookmark()
             } label: {
                 Image(systemName: state.isCurrentSpreadBookmarked ? "bookmark.fill" : "bookmark")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 14.5, weight: .medium))
                     .foregroundStyle(
                         state.isCurrentSpreadBookmarked
-                            ? Color(red: 0.72, green: 0.16, blue: 0.19)
-                            : Color.primary
+                            ? Color(red: 0.86, green: 0.25, blue: 0.26)
+                            : Color(red: 0.95, green: 0.90, blue: 0.82)
                     )
                     .frame(width: 30, height: 30)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(!state.hasDocument)
-            .opacity(state.hasDocument ? 1.0 : 0.4)
+            .opacity(state.hasDocument ? 1.0 : 0.35)
             .help(state.isCurrentSpreadBookmarked ? "Rimuovi segnalibro" : "Aggiungi segnalibro")
 
             Button {
                 prepareExport()
             } label: {
                 Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 14.5, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .frame(width: 30, height: 30)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(!state.hasDocument)
-            .opacity(state.hasDocument ? 1.0 : 0.4)
+            .opacity(state.hasDocument ? 1.0 : 0.35)
             .help("Esporta copia PDF con annotazioni")
             .accessibilityLabel("Esporta PDF annotato")
 
+            Button {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    state.isLampLit.toggle()
+                }
+            } label: {
+                Image(systemName: state.isLampLit ? "lamp.desk.fill" : "lamp.desk")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(
+                        state.isLampLit
+                            ? ScriptoriumPalette.brassHighlight
+                            : Color(red: 0.86, green: 0.80, blue: 0.72).opacity(0.6)
+                    )
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(state.isLampLit ? "Spegni la lampada a olio" : "Accendi la lampada a olio")
+            .accessibilityLabel("Lampada a olio")
+
             HStack(spacing: 4) {
                 Image(systemName: "clock")
-                    .font(.system(size: 12.5, weight: .regular))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(ScriptoriumPalette.antiqueGold.opacity(0.85))
                 Text(state.readingTimerText)
-                    .font(.system(size: 13, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 12.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(Color(red: 0.96, green: 0.92, blue: 0.84))
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 9)
             .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.06), in: Capsule())
+            .background(Color.black.opacity(0.28), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(ScriptoriumPalette.antiqueGold.opacity(0.20), lineWidth: 0.6)
+            )
             .help("Tempo di lettura della sessione")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .floatingPillStyle()
+        .scriptoriumPillStyle()
         .fileImporter(
             isPresented: $isImporterPresented,
             allowedContentTypes: [.pdf],
@@ -152,14 +170,14 @@ struct TopFloatingToolbar: View {
 
     private var toolbarDivider: some View {
         Rectangle()
-            .fill(Color.primary.opacity(0.14))
+            .fill(ScriptoriumPalette.antiqueGold.opacity(0.24))
             .frame(width: 0.75, height: 18)
     }
 }
 
 // MARK: - Bottom Floating Toolbar
 
-/// Barra floating inferiore: navigazione pagine, indicatore (es. 12 – 13) e strumenti di annotazione.
+/// Barra floating inferiore: navigazione pagine, indicatore (es. 12 – 13), strumenti e undo/redo.
 struct BottomFloatingToolbar: View {
     @Bindable var state: ReaderState
 
@@ -168,39 +186,40 @@ struct BottomFloatingToolbar: View {
             // Navigazione pagina precedente / successiva
             HStack(spacing: 4) {
                 Button {
-                    state.goToPrevious()
+                    state.requestPageTurn(.backward)
                 } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .frame(width: 30, height: 30)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!state.canGoBackward)
-                .opacity(state.canGoBackward ? 1.0 : 0.35)
+                .opacity(state.canGoBackward ? 1.0 : 0.32)
                 .help("Pagina precedente")
 
                 Text(state.pageIndicatorText)
-                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .font(.system(size: 13, weight: .medium, design: .serif).monospacedDigit())
+                    .foregroundStyle(Color(red: 0.96, green: 0.91, blue: 0.82))
                     .frame(minWidth: 54)
                     .multilineTextAlignment(.center)
 
                 Button {
-                    state.goToNext()
+                    state.requestPageTurn(.forward)
                 } label: {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .frame(width: 30, height: 30)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!state.canGoForward)
-                .opacity(state.canGoForward ? 1.0 : 0.35)
+                .opacity(state.canGoForward ? 1.0 : 0.32)
                 .help("Pagina successiva")
             }
 
             Rectangle()
-                .fill(Color.primary.opacity(0.14))
+                .fill(ScriptoriumPalette.antiqueGold.opacity(0.24))
                 .frame(width: 0.75, height: 18)
 
             // Selettore strumenti di annotazione
@@ -211,7 +230,7 @@ struct BottomFloatingToolbar: View {
             }
 
             Rectangle()
-                .fill(Color.primary.opacity(0.14))
+                .fill(ScriptoriumPalette.antiqueGold.opacity(0.24))
                 .frame(width: 0.75, height: 18)
 
             // Cronologia undo / redo annotazioni
@@ -226,7 +245,7 @@ struct BottomFloatingToolbar: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!state.canUndoAnnotation)
-                .opacity(state.canUndoAnnotation ? 1.0 : 0.32)
+                .opacity(state.canUndoAnnotation ? 1.0 : 0.30)
                 .help("Annulla annotazione (⌘Z)")
                 .accessibilityLabel("Annulla annotazione")
 
@@ -240,14 +259,14 @@ struct BottomFloatingToolbar: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!state.canRedoAnnotation)
-                .opacity(state.canRedoAnnotation ? 1.0 : 0.32)
+                .opacity(state.canRedoAnnotation ? 1.0 : 0.30)
                 .help("Ripeti annotazione (⇧⌘Z)")
                 .accessibilityLabel("Ripeti annotazione")
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .floatingPillStyle()
+        .scriptoriumPillStyle()
     }
 
     private func toolButton(for tool: AnnotationTool) -> some View {
@@ -260,18 +279,22 @@ struct BottomFloatingToolbar: View {
                 if isSelected {
                     Circle()
                         .fill(selectionBackground(for: tool))
+                        .overlay(
+                            Circle()
+                                .strokeBorder(ScriptoriumPalette.antiqueGold.opacity(0.50), lineWidth: 0.75)
+                        )
                 }
 
                 Image(systemName: tool.systemImage)
                     .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(iconForeground(for: tool, isSelected: isSelected))
 
-                // Puntino cromatico discreto per distinguere i due evidenziatori
+                // Puntino cromatico discreto per distinguere evidenziatore giallo e rosa
                 if tool == .highlighterYellow || tool == .highlighterPink {
                     Circle()
                         .fill(tool.tintColor)
-                        .frame(width: 6, height: 6)
-                        .overlay(Circle().stroke(Color.black.opacity(0.2), lineWidth: 0.5))
+                        .frame(width: 6.5, height: 6.5)
+                        .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 0.5))
                         .offset(x: 7, y: 7)
                 }
             }
@@ -287,24 +310,24 @@ struct BottomFloatingToolbar: View {
     private func selectionBackground(for tool: AnnotationTool) -> Color {
         switch tool {
         case .highlighterYellow:
-            return tool.tintColor.opacity(0.32)
+            return tool.tintColor.opacity(0.30)
         case .highlighterPink:
             return tool.tintColor.opacity(0.28)
         case .none:
-            return Color.primary.opacity(0.14)
+            return ScriptoriumPalette.antiqueGold.opacity(0.22)
         default:
-            return tool.tintColor.opacity(0.22)
+            return ScriptoriumPalette.antiqueGold.opacity(0.18)
         }
     }
 
     private func iconForeground(for tool: AnnotationTool, isSelected: Bool) -> Color {
         switch tool {
         case .highlighterYellow, .highlighterPink:
-            return isSelected ? Color.primary : Color.primary.opacity(0.82)
+            return isSelected ? ScriptoriumPalette.brassHighlight : Color(red: 0.94, green: 0.89, blue: 0.80).opacity(0.86)
         case .none:
-            return isSelected ? Color.primary : Color.secondary
+            return isSelected ? ScriptoriumPalette.brassHighlight : Color(red: 0.88, green: 0.82, blue: 0.72).opacity(0.75)
         default:
-            return isSelected ? tool.tintColor : Color.primary.opacity(0.8)
+            return isSelected ? ScriptoriumPalette.brassHighlight : Color(red: 0.93, green: 0.88, blue: 0.79).opacity(0.82)
         }
     }
 }
