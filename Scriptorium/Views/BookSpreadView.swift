@@ -185,9 +185,22 @@ struct BookSpreadView: View {
             Color.white
 
             if let page {
-                PDFPageImageView(page: page, targetSize: size)
-                    .frame(width: size.width, height: size.height)
-                    .id(pageIndex ?? -1)
+                let fittedSize = fittedPageSize(for: page, inside: size)
+                ZStack {
+                    PDFPageImageView(page: page, targetSize: fittedSize)
+                        .frame(width: fittedSize.width, height: fittedSize.height)
+                        .id(pageIndex ?? -1)
+
+                    if let pageIndex {
+                        AnnotationCanvasView(
+                            state: state,
+                            pageIndex: pageIndex,
+                            pageSize: fittedSize
+                        )
+                        .id(pageIndex)
+                    }
+                }
+                .frame(width: fittedSize.width, height: fittedSize.height)
             } else {
                 // Foglio di chiusura leggermente più calmo quando lo spread è dispari
                 Color(red: 0.99, green: 0.985, blue: 0.97)
@@ -205,6 +218,16 @@ struct BookSpreadView: View {
         }
         .frame(width: size.width, height: size.height)
         .clipped()
+    }
+
+    private func fittedPageSize(for page: PDFPage, inside containerSize: CGSize) -> CGSize {
+        let natural = PDFPageRenderer.displaySize(for: page)
+        guard natural.width > 0, natural.height > 0,
+              containerSize.width > 0, containerSize.height > 0 else {
+            return containerSize
+        }
+        let scale = min(containerSize.width / natural.width, containerSize.height / natural.height)
+        return CGSize(width: natural.width * scale, height: natural.height * scale)
     }
 
     @ViewBuilder

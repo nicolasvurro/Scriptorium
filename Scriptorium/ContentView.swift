@@ -64,6 +64,16 @@ struct ContentView: View {
                     isImporterPresented = true
                 }
                 .keyboardShortcut("o", modifiers: .command)
+
+                Button("Annulla annotazione") {
+                    readerState.undoAnnotation()
+                }
+                .keyboardShortcut("z", modifiers: .command)
+
+                Button("Ripeti annotazione") {
+                    readerState.redoAnnotation()
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
             }
             .labelsHidden()
             .opacity(0)

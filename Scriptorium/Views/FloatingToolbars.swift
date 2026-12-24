@@ -29,11 +29,14 @@ private extension View {
 
 // MARK: - Top Floating Toolbar
 
-/// Barra floating superiore: apri PDF, titolo, segnalibro e timer di lettura.
+/// Barra floating superiore: apri PDF, titolo, segnalibro, esporta PDF annotato e timer di lettura.
 struct TopFloatingToolbar: View {
     @Bindable var state: ReaderState
     @Binding var isImporterPresented: Bool
     var onError: (String) -> Void
+
+    @State private var isExporterPresented = false
+    @State private var exportedFile: ExportedPDFFile?
 
     var body: some View {
         HStack(spacing: 14) {
@@ -77,6 +80,20 @@ struct TopFloatingToolbar: View {
             .opacity(state.hasDocument ? 1.0 : 0.4)
             .help(state.isCurrentSpreadBookmarked ? "Rimuovi segnalibro" : "Aggiungi segnalibro")
 
+            Button {
+                prepareExport()
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 14.5, weight: .medium))
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!state.hasDocument)
+            .opacity(state.hasDocument ? 1.0 : 0.4)
+            .help("Esporta copia PDF con annotazioni")
+            .accessibilityLabel("Esporta PDF annotato")
+
             HStack(spacing: 4) {
                 Image(systemName: "clock")
                     .font(.system(size: 12.5, weight: .regular))
@@ -109,6 +126,27 @@ struct TopFloatingToolbar: View {
             case .failure(let error):
                 onError(error.localizedDescription)
             }
+        }
+        .fileExporter(
+            isPresented: $isExporterPresented,
+            document: exportedFile,
+            contentType: .pdf,
+            defaultFilename: "\(state.documentTitle)-annotato"
+        ) { result in
+            exportedFile = nil
+            if case .failure(let error) = result {
+                onError(error.localizedDescription)
+            }
+        }
+    }
+
+    private func prepareExport() {
+        do {
+            let data = try state.exportAnnotatedPDF()
+            exportedFile = ExportedPDFFile(data: data)
+            isExporterPresented = true
+        } catch {
+            onError(error.localizedDescription)
         }
     }
 
@@ -170,6 +208,41 @@ struct BottomFloatingToolbar: View {
                 ForEach(AnnotationTool.allCases) { tool in
                     toolButton(for: tool)
                 }
+            }
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.14))
+                .frame(width: 0.75, height: 18)
+
+            // Cronologia undo / redo annotazioni
+            HStack(spacing: 2) {
+                Button {
+                    state.undoAnnotation()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!state.canUndoAnnotation)
+                .opacity(state.canUndoAnnotation ? 1.0 : 0.32)
+                .help("Annulla annotazione (⌘Z)")
+                .accessibilityLabel("Annulla annotazione")
+
+                Button {
+                    state.redoAnnotation()
+                } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!state.canRedoAnnotation)
+                .opacity(state.canRedoAnnotation ? 1.0 : 0.32)
+                .help("Ripeti annotazione (⇧⌘Z)")
+                .accessibilityLabel("Ripeti annotazione")
             }
         }
         .padding(.horizontal, 12)
