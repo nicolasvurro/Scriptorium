@@ -521,4 +521,70 @@ struct ScriptoriumTests {
         #expect(leftRect.midX < rightRect.midX)
         #expect(leftRect.minY > 0 && leftRect.maxY < 800)
     }
+
+    @Test func paperSettingsScaleCaliperAndPhysicsAcrossTypes() {
+        var bible = PaperSettings()
+        bible.selectType(.bible)
+        var coated = PaperSettings()
+        coated.selectType(.coated)
+
+        // La carta Bibbia è molto più sottile, flessibile e leggera della Patinata
+        #expect(bible.caliperMm < coated.caliperMm * 0.5)
+        #expect(bible.physicsProfile.flex > coated.physicsProfile.flex)
+        #expect(bible.physicsProfile.airy > coated.physicsProfile.airy)
+        #expect(bible.physicsProfile.flutterAmount > coated.physicsProfile.flutterAmount)
+
+        // Modifica e ripristino dei valori predefiniti del tipo
+        bible.weightGsm = 140
+        bible.age = 0.8
+        bible.resetToTypeDefaults()
+        #expect(bible.weightGsm == PaperType.bible.defaultGsm)
+        #expect(bible.age == 0.0)
+    }
+
+    @Test func deskSurfacesAvoidPureWhiteAndPureBlack() {
+        let light = DeskSurface.warmWhite.centerRGB
+        let dark = DeskSurface.darkBrown.centerRGB
+        // Chiara: mai bianco assoluto #FFFFFF
+        #expect(light.0 < 0.96 && light.1 < 0.96 && light.2 < 0.96)
+        // Scura: marrone caldo, mai nero assoluto #000000
+        #expect(dark.0 > dark.1 && dark.1 > dark.2 && dark.2 > 0.08)
+    }
+
+    @Test func turningLeafMatchesRestingGeometryExactlyAtEndpoints() {
+        let physics = LeafMeshPhysics()
+        let block = physics.solveOpenBlock(pageWidth: 1.24, leftStackHeight: 0.02, rightStackHeight: 0.36)
+        let landedExact = physics.computeGeometry(
+            parameters: LeafTurnParameters(progress: 1.0),
+            pageWidth: 1.24,
+            pageHeight: 2.0,
+            rightStackHeight: 0.36,
+            leftStackHeight: 0.02,
+            cachedBlock: block,
+            includeFlightClearance: false
+        )
+        let resting = physics.restingGeometry(
+            side: -1.0,
+            pageWidth: 1.24,
+            pageHeight: 2.0,
+            block: block
+        )
+        var maxDelta: Float = 0
+        for i in 0..<landedExact.positions.count {
+            maxDelta = max(maxDelta, simd_distance(landedExact.positions[i], resting.positions[i]))
+        }
+        #expect(maxDelta < 0.0005)
+
+        // Durante il trascinamento/holding vicino a t = 1 mantiene sempre clearance positiva anti Z-fighting
+        let heldNearEnd = physics.computeGeometry(
+            parameters: LeafTurnParameters(progress: 0.99),
+            pageWidth: 1.24,
+            pageHeight: 2.0,
+            rightStackHeight: 0.36,
+            leftStackHeight: 0.02,
+            cachedBlock: block,
+            includeFlightClearance: true
+        )
+        #expect(heldNearEnd.positions[0].z > resting.positions[0].z + 0.002)
+    }
 }

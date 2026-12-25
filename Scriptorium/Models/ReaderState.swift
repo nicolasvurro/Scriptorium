@@ -97,6 +97,14 @@ final class ReaderState {
     var isLibraryPresented: Bool = true
     /// Controlla la lampada a olio sullo scrittoio e nello scaffale.
     var isLampLit: Bool = true
+    /// Tipo di carta, grammatura (spessore/flessibilità), grana, tonalità ed età.
+    var paperSettings: PaperSettings = PaperSettings.load()
+    /// Superficie minimalista opaca sotto il libro (bianco caldo o marrone scuro).
+    var deskSurface: DeskSurface = DeskSurface.load()
+    /// Luce ambientale e ombre atmosferiche della stanza (Finestra, Lampada, Tramonto, Sera).
+    var ambientLight: AmbientLightPreset = AmbientLightPreset.load()
+    /// Stato apertura pannello impostazioni carta/superficie (mantiene visibili le barre).
+    var isSettingsPresented: Bool = false
 
     /// Incrementato quando un libro viene aperto dalla libreria o da file per avviare l'animazione 3D di apertura copertina.
     private(set) var openAnimationID: Int = 0
@@ -114,8 +122,9 @@ final class ReaderState {
     private(set) var requestedTurnDirection: PageTurnDirection = .forward
     private(set) var turnRequestID: Int = 0
 
-    /// Chiave stabile del documento corrente per la persistenza locale.
+    /// Chiave stabile e URL locale del documento corrente per la persistenza e il rendering PDF in background.
     private(set) var currentDocumentKey: String?
+    private(set) var currentDocumentURL: URL?
     private let annotationStore: AnnotationStore
     private let libraryStore: LibraryStore
 
@@ -321,9 +330,36 @@ final class ReaderState {
             title: entry.title,
             sourceURL: url,
             registerInLibrary: true,
-            existingDocumentKey: entry.id
+            existingDocumentKey: entry.id,
+            deferLibraryPersist: true
         )
         isLibraryPresented = false
+    }
+
+    func setDeskSurface(_ surface: DeskSurface) {
+        deskSurface = surface
+        surface.save()
+    }
+
+    func setAmbientLight(_ preset: AmbientLightPreset) {
+        ambientLight = preset
+        isLampLit = (preset != .fireside)
+        preset.save()
+    }
+
+    func selectPaperType(_ type: PaperType) {
+        paperSettings.selectType(type)
+        paperSettings.save()
+    }
+
+    func updatePaperSettings(_ mutate: (inout PaperSettings) -> Void) {
+        mutate(&paperSettings)
+        paperSettings.save()
+    }
+
+    func resetPaperSettings() {
+        paperSettings.resetToTypeDefaults()
+        paperSettings.save()
     }
 
     func removeLibraryEntry(_ entry: LibraryEntry) {
@@ -358,28 +394,47 @@ final class ReaderState {
         title: String,
         sourceURL: URL? = nil,
         registerInLibrary: Bool = false,
-        existingDocumentKey: String? = nil
+        existingDocumentKey: String? = nil,
+        deferLibraryPersist: Bool = false
     ) {
         let key = existingDocumentKey ?? AnnotationStore.documentKey(for: document, title: title, sourceURL: sourceURL)
 
         var restoredSpread = 0
         var restoredBookmarks: Set<Int> = []
 
-        if registerInLibrary,
-           let entry = try? libraryStore.upsertBook(
-               documentKey: key,
-               title: title,
-               document: document,
-               sourceURL: sourceURL
-           ) {
-            restoredSpread = entry.lastSpreadIndex
-            restoredBookmarks = Set(entry.bookmarks)
-            refreshLibraryState()
+        if registerInLibrary {
+            if deferLibraryPersist, let existing = libraryEntries.first(where: { $0.id == key }) {
+                // Ripristino istantaneo dalla memoria: nessun I/O sincrono su disco durante il clic di apertura!
+                restoredSpread = existing.lastSpreadIndex
+                restoredBookmarks = Set(existing.bookmarks)
+                let docRef = document
+                let urlRef = sourceURL
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+                    guard let self else { return }
+                    _ = try? self.libraryStore.upsertBook(
+                        documentKey: key,
+                        title: title,
+                        document: docRef,
+                        sourceURL: urlRef
+                    )
+                    self.refreshLibraryState()
+                }
+            } else if let entry = try? libraryStore.upsertBook(
+                documentKey: key,
+                title: title,
+                document: document,
+                sourceURL: sourceURL
+            ) {
+                restoredSpread = entry.lastSpreadIndex
+                restoredBookmarks = Set(entry.bookmarks)
+                refreshLibraryState()
+            }
         }
 
         pdfDocument = document
         documentTitle = title
         currentDocumentKey = key
+        currentDocumentURL = sourceURL
         currentSpreadIndex = restoredSpread
         clampSpreadIndex()
         bookmarks = restoredBookmarks

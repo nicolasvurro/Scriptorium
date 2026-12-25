@@ -22,55 +22,58 @@ struct BookSpreadView: View {
             let showSpread = shouldShowSpread(for: geometry.size)
 
             ZStack {
-                if state.hasDocument {
-                    ZStack(alignment: .topLeading) {
-                        Book3DSceneView(state: state) { leftRect, rightRect in
-                            projectedLeftRect = leftRect
-                            projectedRightRect = rightRect
-                        }
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .allowsHitTesting(state.selectedTool == .none)
+                // Pre-montato in modo permanente (in pausa finché la libreria è aperta -> 0% GPU a riposo, 0 ms al clic!)
+                ZStack(alignment: .topLeading) {
+                    Book3DSceneView(state: state) { leftRect, rightRect in
+                        projectedLeftRect = leftRect
+                        projectedRightRect = rightRect
+                    }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .allowsHitTesting(state.hasDocument && !state.isLibraryPresented && state.selectedTool == .none)
 
-                        // Overlay annotazioni 2D allineato via `projectPoint` quando uno strumento è attivo
-                        if state.selectedTool != .none {
-                            if let leftIndex = state.leftPageIndex,
-                               projectedLeftRect.width > 10,
-                               projectedLeftRect.height > 10 {
-                                AnnotationCanvasView(
-                                    state: state,
-                                    pageIndex: leftIndex,
-                                    pageSize: projectedLeftRect.size
-                                )
-                                .id(leftIndex)
-                                .position(x: projectedLeftRect.midX, y: projectedLeftRect.midY)
-                            }
-
-                            if let rightIndex = state.rightPageIndex,
-                               projectedRightRect.width > 10,
-                               projectedRightRect.height > 10 {
-                                AnnotationCanvasView(
-                                    state: state,
-                                    pageIndex: rightIndex,
-                                    pageSize: projectedRightRect.size
-                                )
-                                .id(rightIndex)
-                                .position(x: projectedRightRect.midX, y: projectedRightRect.midY)
-                            }
+                    // Overlay annotazioni 2D allineato via `projectPoint` quando uno strumento è attivo
+                    if state.hasDocument && !state.isLibraryPresented && state.selectedTool != .none {
+                        if let leftIndex = state.leftPageIndex,
+                           projectedLeftRect.width > 10,
+                           projectedLeftRect.height > 10 {
+                            AnnotationCanvasView(
+                                state: state,
+                                pageIndex: leftIndex,
+                                pageSize: projectedLeftRect.size
+                            )
+                            .id(leftIndex)
+                            .position(x: projectedLeftRect.midX, y: projectedLeftRect.midY)
                         }
 
-                        // Fettuccia segnalibro bordeaux che spunta dal bordo superiore del codice
-                        if state.isCurrentSpreadBookmarked && projectedRightRect.width > 20 {
-                            BookmarkRibbonView()
-                                .position(
-                                    x: projectedRightRect.maxX - 38,
-                                    y: max(projectedRightRect.minY + 12, 16)
-                                )
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                                .allowsHitTesting(false)
+                        if let rightIndex = state.rightPageIndex,
+                           projectedRightRect.width > 10,
+                           projectedRightRect.height > 10 {
+                            AnnotationCanvasView(
+                                state: state,
+                                pageIndex: rightIndex,
+                                pageSize: projectedRightRect.size
+                            )
+                            .id(rightIndex)
+                            .position(x: projectedRightRect.midX, y: projectedRightRect.midY)
                         }
                     }
-                    .animation(.easeInOut(duration: 0.22), value: state.isCurrentSpreadBookmarked)
-                } else {
+
+                    // Fettuccia segnalibro bordeaux che spunta dal bordo superiore del codice
+                    if state.hasDocument && state.isCurrentSpreadBookmarked && projectedRightRect.width > 20 {
+                        BookmarkRibbonView()
+                            .position(
+                                x: projectedRightRect.maxX - 38,
+                                y: max(projectedRightRect.minY + 12, 16)
+                            )
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .allowsHitTesting(false)
+                    }
+                }
+                .opacity(state.hasDocument ? 1 : 0)
+                .allowsHitTesting(state.hasDocument && !state.isLibraryPresented)
+                .animation(.easeInOut(duration: 0.22), value: state.isCurrentSpreadBookmarked)
+
+                if !state.hasDocument {
                     emptyCodexView(in: geometry.size, showSpread: showSpread)
                         .padding(.horizontal, 30)
                         .padding(.top, 78)

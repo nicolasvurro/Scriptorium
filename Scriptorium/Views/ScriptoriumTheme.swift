@@ -66,70 +66,37 @@ struct SeededGenerator {
 
 // MARK: - Scriptorium Desk Background
 
-/// Scrivania in noce antico con tavole, venature procedurali, luce della lampada a olio e chiaroscuro.
+/// Superficie opaca minimalista sotto il libro aperto (bianco caldo morbido o marrone scuro caldo).
 struct ScriptoriumDeskBackground: View {
+    var surface: DeskSurface = .darkBrown
     var isLampLit: Bool = true
 
     var body: some View {
+        let c = surface.centerRGB
+        let e = surface.edgeRGB
         ZStack {
-            // Base calda in legno scuro
-            LinearGradient(
-                colors: [
-                    ScriptoriumPalette.deskLight,
-                    ScriptoriumPalette.deskMid,
-                    ScriptoriumPalette.deskDark
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-
-            // Tavole orizzontali e venature organiche disegnate proceduralmente
-            WoodGrainCanvas()
-                .allowsHitTesting(false)
-
-            // Sottomano centrale in pelle scura opaca con sottile cucitura dorata
-            DeskBlotterOverlay()
-                .allowsHitTesting(false)
-
-            // Alone caldo della lampada a olio / candela proveniente dall'alto a destra
             RadialGradient(
                 colors: [
-                    Color(red: 0.99, green: 0.84, blue: 0.54).opacity(isLampLit ? 0.32 : 0.08),
-                    Color(red: 0.92, green: 0.70, blue: 0.36).opacity(isLampLit ? 0.14 : 0.03),
-                    Color.clear
+                    Color(red: c.0, green: c.1, blue: c.2),
+                    Color(red: e.0, green: e.1, blue: e.2)
                 ],
-                center: UnitPoint(x: 0.78, y: 0.24),
-                startRadius: 30,
-                endRadius: 780
-            )
-            .allowsHitTesting(false)
-            .animation(.easeInOut(duration: 0.35), value: isLampLit)
-
-            // Riflesso caldo morbido proprio sul piano centrale dove poggia il codice
-            RadialGradient(
-                colors: [
-                    Color(red: 0.98, green: 0.90, blue: 0.74).opacity(isLampLit ? 0.14 : 0.05),
-                    Color.clear
-                ],
-                center: UnitPoint(x: 0.50, y: 0.48),
-                startRadius: 60,
-                endRadius: 540
-            )
-            .allowsHitTesting(false)
-            .animation(.easeInOut(duration: 0.35), value: isLampLit)
-
-            // Vignettatura chiaroscuro profonda lungo i margini
-            RadialGradient(
-                colors: [
-                    Color.clear,
-                    ScriptoriumPalette.deskDeepShadow.opacity(isLampLit ? 0.40 : 0.54),
-                    ScriptoriumPalette.deskDeepShadow.opacity(isLampLit ? 0.74 : 0.86)
-                ],
-                center: .center,
-                startRadius: 220,
+                center: UnitPoint(x: 0.5, y: 0.48),
+                startRadius: 80,
                 endRadius: 960
             )
+
+            // Morbidissima luce ambientale coerente con la lampada
+            RadialGradient(
+                colors: [
+                    Color(red: 1.0, green: 0.94, blue: 0.82).opacity(surface == .warmWhite ? (isLampLit ? 0.10 : 0.02) : (isLampLit ? 0.09 : 0.02)),
+                    Color.clear
+                ],
+                center: UnitPoint(x: 0.72, y: 0.28),
+                startRadius: 40,
+                endRadius: 720
+            )
             .allowsHitTesting(false)
+            .animation(.easeInOut(duration: 0.35), value: isLampLit)
         }
     }
 }

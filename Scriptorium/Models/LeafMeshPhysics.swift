@@ -6,26 +6,47 @@
 import Foundation
 import simd
 
+/// Profilo fisico leggero della carta: controlla morbidezza, peso, sfarfallio e curvatura di riposo.
+struct PaperPhysicsProfile: Equatable, Sendable {
+    /// Flessibilità relativa (`1.0` carta libro standard; `> 1.0` più sottile e morbida).
+    var flex: Double
+    /// Quanto si incurva/cede il bordo libero per gravità e inerzia.
+    var sag: Double
+    /// Presa dell'aria sul foglio leggero (rallenta lievemente la caduta e attiva il flutter).
+    var airy: Double
+    /// Frequenza relativa di richiamo elastico del bordo libero.
+    var ring: Double
+    /// Altezza relativa dell'arco di riposo vicino alla piega centrale.
+    var archScale: Double
+    /// Intensità base dell'arrotolamento allo sfoglio.
+    var curlBase: Double
+    /// Micro-vibrazione del bordo sui fogli più sottili in movimento rapido.
+    var flutterAmount: Double
+    /// Svasatura laterale del taglio pagine.
+    var edgeFlare: Double
+
+    static let scriptoriumFine = PaperPhysicsProfile(
+        flex: 1.18,
+        sag: 1.15,
+        airy: 1.32,
+        ring: 0.86,
+        archScale: 0.56,
+        curlBase: 1.32,
+        flutterAmount: 0.036,
+        edgeFlare: 0.24
+    )
+}
+
 /// Parametri fisici che descrivono la curvatura istantanea di un foglio 3D.
-/// Ispirato a una catena incernierata nel dorso con arrotolamento conico sull'angolo afferrato.
 struct LeafTurnParameters: Equatable, Sendable {
-    /// Avanzamento dello sfoglio: `0` appoggiato sulla pila destra, `1` sulla pila sinistra.
     var progress: Double
-    /// Ritardo (positivo) o anticipo (negativo) del bordo libero rispetto al moto dalla rilegatura.
     var bend: Double = 0
-    /// Intensità dell'arrotolamento del bordo libero lontano dalla pila sottostante.
     var curlAmount: Double = 0
-    /// Esponente di crescita della curva lungo il raggio del rotolo.
     var curlPower: Double = 0.86
-    /// Ampiezza di riferimento del rotolo (in unità pagina).
-    var curlSpan: Double = 1.65
-    /// Inclinazione della linea di piega in radianti (`0` verticale, `±0.5` angolo).
+    var curlSpan: Double = 1.85
     var curlAngle: Double = 0
-    /// Posizione orizzontale della linea di piega lungo la larghezza della pagina (0...1).
     var pivotU: Double = 0.72
-    /// Posizione verticale dell'impugnatura lungo l'altezza della pagina (0 basso, 1 alto).
     var pivotV: Double = 0.5
-    /// Effetto conico: stringe il rotolo vicino all'angolo tenuto e lo apre verso il margine libero.
     var cone: Double = 0
 }
 
@@ -35,14 +56,45 @@ struct LeafMeshGeometry: Sendable {
     let normals: [SIMD3<Float>]
 }
 
-/// Motore matematico puro (indipendente da SceneKit/SwiftUI) per il calcolo di un foglio di carta reale:
-/// - sezione trasversale a catena incernierata al dorso centrale (`x = 0`);
-/// - arco naturale di riposo sopra la pila sinistra/destra;
-/// - collisione garantita così il foglio non penetra mai nella pila sottostante né oltrepassa il dorso;
-/// - arrotolamento conico che si srotola passando per la verticale (`t = 0.5`) e si riarrotola dall'altro lato.
+/// Forma fisica completa del blocco pagine aperto (fedele a `BlockShape` in `block.js` di Folio):
+/// ogni strato `l = 0...blockLayers` ha uguale lunghezza d'arco `pageWidth`, parte ortogonale all'arco
+/// del dorso e si distende fino al taglio esterno producendo curva del dorso, vuoto inferiore e taglio a ventaglio reali.
+struct OpenBlockShape: Sendable {
+    let layers: Int
+    let stationsCount: Int
+    /// Coordinate positive (dal dorso verso l'esterno) per ciascun lato: `0 = destra (+X)`, `1 = sinistra (poi specchiata a -X)`.
+    let rightX: [Double]
+    let rightZ: [Double]
+    let rightA: [Double]
+    let leftX: [Double]
+    let leftZ: [Double]
+    let leftA: [Double]
+    /// Distanza dal centro in cui il foglio inferiore di ciascun lato poggia sul piatto (definisce l'arco cavo del dorso).
+    let footRight: Double
+    let footLeft: Double
+    /// Estensione massima del taglio esterno sul fondo (`l = 0, i = NARC`) per dimensionare i piatti con precisione reale.
+    let outerBottomRightX: Double
+    let outerBottomLeftX: Double
+    /// Punto condiviso della cucitura centrale nel gutter.
+    let gutterX: Double
+    let gutterZ: Double
+    /// Altezza delle due pile usate per risolvere questo blocco.
+    let leftHeight: Double
+    let rightHeight: Double
+
+    /// Indice della pagina leggibile superiore (`l = layers`).
+    var topLayerOffset: Int { layers * stationsCount }
+}
+
+/// Motore matematico puro (indipendente da SceneKit/SwiftUI) per il libro aperto e lo sfoglio fisico:
+/// - risolutore multistrato `BlockShape` (ispirato a `block.js` di Folio) con lunghezza d'arco esatta;
+/// - taglio testa, piede e fore-edge curvo a ventaglio multistrato + arco cavo della rilegatura;
+/// - foglio in movimento con catena incernierata, compensazione esatta del drift (`0.0000` all'atterraggio),
+///   clearance costante anti Z-fighting e arrotolamento conico.
 struct LeafMeshPhysics: Sendable {
-    static let horizontalSegments = 28
-    static let verticalSegments = 14
+    static let horizontalSegments = 40
+    static let verticalSegments = 18
+    static let blockLayers = 10
     static let stationCount = horizontalSegments + 1
     static let rowCount = verticalSegments + 1
 
@@ -50,30 +102,41 @@ struct LeafMeshPhysics: Sendable {
     private static let coneMin = 0.6
     private static let coneMax = 1.8
 
-    /// Stazioni orizzontali `[0, 1]` leggermente più fitte vicino al dorso per rendere morbida la piega.
+    // Tabelle pre-calcolate per le 3 funzioni base di `leafCurve` (`block.js` di Folio)
+    private static let qN = 256
+    private static let qMax = 24.0
+    private static let tableE: [Double] = (0...(qN + 1)).map { i in
+        let q = (Double(i) / Double(qN)) * qMax
+        return (1.0 + q + 0.35 * q * q) * exp(-q)
+    }
+    private static let tableB: [Double] = (0...(qN + 1)).map { i in
+        let q = (Double(i) / Double(qN)) * qMax
+        return q * q * exp(1.6 - q) * 0.5
+    }
+    private static let tableD: [Double] = (0...(qN + 1)).map { i in
+        let q = (Double(i) / Double(qN)) * qMax
+        let d = (q - 5.2) / 2.6
+        return exp(-d * d)
+    }
+
+    let profile: PaperPhysicsProfile
     let stations: [Double]
-    /// Stazioni verticali `[0, 1]`.
     let rows: [Double]
-    /// Indici dei triangoli per il lato frontale (front-facing da `+Z` quando il foglio è a destra).
     let frontIndices: [UInt32]
-    /// Indici dei triangoli invertiti per il retro (front-facing da `+Z` quando il foglio è a sinistra).
     let backIndices: [UInt32]
-    /// Coordinate UV per il lato frontale (`u: 0 → 1` da dorso a margine destro).
     let frontTexCoords: [SIMD2<Float>]
-    /// Coordinate UV per il retro (`u: 1 → 0` così il testo è sempre dritto e mai specchiato).
     let backTexCoords: [SIMD2<Float>]
 
-    /// Tabella rapida da `s ∈ [0, 1]` all'indice di stazione frazionario.
     private let stationLookup: [Double]
     private let tipWeights: [Double]
 
-    init() {
+    init(profile: PaperPhysicsProfile = .scriptoriumFine) {
+        self.profile = profile
         var sValues: [Double] = []
         sValues.reserveCapacity(Self.stationCount)
         for i in 0..<Self.stationCount {
             let linear = Double(i) / Double(Self.horizontalSegments)
-            // Addensa i punti vicino al dorso dove la curvatura del codice è maggiore
-            let clustered = pow(linear, 1.32)
+            let clustered = 0.24 * linear + 0.76 * pow(linear, 1.9)
             sValues.append(clustered)
         }
         sValues[0] = 0
@@ -86,8 +149,7 @@ struct LeafMeshPhysics: Sendable {
             rValues.append(Double(j) / Double(Self.verticalSegments))
         }
         self.rows = rValues
-
-        self.tipWeights = sValues.map { pow($0, 1.55) }
+        self.tipWeights = sValues.map { pow($0, 1.52) }
 
         let lookupSize = 256
         var lookup = [Double](repeating: 0, count: lookupSize + 2)
@@ -109,12 +171,10 @@ struct LeafMeshPhysics: Sendable {
         bUV.reserveCapacity(Self.stationCount * Self.rowCount)
 
         for j in 0..<Self.rowCount {
-            // In SceneKit con CGImage/Metal UV v=0 corrisponde al bordo superiore (+Y) e v=1 all'inferiore (-Y)
             let v = Float(1.0 - rValues[j])
             for i in 0..<Self.stationCount {
                 let u = Float(sValues[i])
                 fUV.append(SIMD2<Float>(u, v))
-                // Sul retro il dorso diventa il bordo destro dell'immagine (u = 1)
                 bUV.append(SIMD2<Float>(1.0 - u, v))
             }
         }
@@ -133,10 +193,7 @@ struct LeafMeshPhysics: Sendable {
                 let b = a + 1
                 let c = a + UInt32(Self.stationCount)
                 let d = c + 1
-
-                // Fronte (CCW visto da +Z quando la pagina è a destra)
                 fIndices.append(contentsOf: [a, b, d, a, d, c])
-                // Retro (winding opposto così è visibile solo dopo aver superato la verticale)
                 bIndices.append(contentsOf: [a, d, b, a, c, d])
             }
         }
@@ -144,38 +201,272 @@ struct LeafMeshPhysics: Sendable {
         self.backIndices = bIndices
     }
 
-    // MARK: - Resting Stack Profile
+    // MARK: - Exact Multi-Layer Open Book Solver (Folio BlockShape)
 
-    /// Altezza caratteristica del profilo a schiena d'asino della pagina aperta sul codice.
-    /// Il bordo del dorso (`u = 0`) parte dalla base della rilegatura e sale dolcemente sopra la pila
-    /// senza mai scendere sotto il blocco `SCNBox` sottostante.
+    /// Risolve la curva di un singolo foglio da `(x0, z0)` con angolo iniziale `a0` fino ad adagiarsi piatto a `z1`
+    /// preservando esattamente la lunghezza d'arco `width`.
+    private func solveLeafCurve(
+        into X: inout [Double],
+        intoZ Z: inout [Double],
+        intoA A: inout [Double],
+        offset: Int,
+        width: Double,
+        x0: Double,
+        z0: Double,
+        a0: Double,
+        z1: Double,
+        len: Double,
+        droop: Double
+    ) {
+        let rise = z1 - z0
+        let nq = 44
+        let qs = Double(Self.qN) / Self.qMax
+        let safeLen = max(len, 1e-4)
+
+        var eArr = [Double](repeating: 0, count: nq)
+        var bArr = [Double](repeating: 0, count: nq)
+        var hArr = [Double](repeating: 0, count: nq)
+
+        var s0 = 0.0
+        for i in 0..<nq {
+            let t = Double(i + 1) / Double(nq)
+            let s1 = width * (0.12 * t + 0.88 * t * t)
+            let f = min(Double(Self.qN), (((s0 + s1) * 0.5) / safeLen) * qs)
+            let j = Int(f)
+            let w = f - Double(j)
+            let te = Self.tableE[j] + (Self.tableE[j + 1] - Self.tableE[j]) * w
+            let tb = Self.tableB[j] + (Self.tableB[j + 1] - Self.tableB[j]) * w
+            let td = Self.tableD[j] + (Self.tableD[j + 1] - Self.tableD[j]) * w
+            eArr[i] = a0 * te - droop * td
+            bArr[i] = tb
+            hArr[i] = s1 - s0
+            s0 = s1
+        }
+
+        // Ricerca Newton + bisezione per trovare `k` così che la curva arrivi esattamente a `z1`
+        var lo = -2.2
+        var hi = 2.2
+        var k = 0.0
+        for _ in 0..<20 {
+            var z = 0.0
+            var dz = 0.0
+            for i in 0..<nq {
+                let a = eArr[i] + k * bArr[i]
+                if a > 1.5 {
+                    z += 0.99749 * hArr[i]
+                } else if a < -1.5 {
+                    z -= 0.99749 * hArr[i]
+                } else {
+                    z += sin(a) * hArr[i]
+                    dz += cos(a) * bArr[i] * hArr[i]
+                }
+            }
+            let err = z - rise
+            if abs(err) < 1e-5 { break }
+            if err > 0 { hi = k } else { lo = k }
+            let candidate = dz > 1e-4 ? (k - err / dz) : 0.5 * (lo + hi)
+            k = (candidate > lo && candidate < hi) ? candidate : 0.5 * (lo + hi)
+        }
+
+        func angleAt(_ s: Double) -> Double {
+            let f = min(Double(Self.qN), (s / safeLen) * qs)
+            let j = Int(f)
+            let w = f - Double(j)
+            let te = Self.tableE[j] + (Self.tableE[j + 1] - Self.tableE[j]) * w
+            let tb = Self.tableB[j] + (Self.tableB[j + 1] - Self.tableB[j]) * w
+            let td = Self.tableD[j] + (Self.tableD[j + 1] - Self.tableD[j]) * w
+            let a = a0 * te + k * tb - droop * td
+            return min(max(a, -1.5), 1.5)
+        }
+
+        var x = x0
+        var z = z0
+        var s = 0.0
+        X[offset] = x
+        Z[offset] = z
+        A[offset] = a0
+        for i in 1..<Self.stationCount {
+            let s1 = stations[i] * width
+            let ds = (s1 - s) / 3.0
+            for m in 0..<3 {
+                let a = angleAt(s + (Double(m) + 0.5) * ds)
+                x += cos(a) * ds
+                z += sin(a) * ds
+            }
+            s = s1
+            X[offset + i] = x
+            Z[offset + i] = z
+            A[offset + i] = angleAt(s)
+        }
+    }
+
+    /// Risolve l'intera sezione 3D del blocco pagine aperto (sinistra e destra) con le identiche equazioni di `block.js`.
+    func solveOpenBlock(
+        pageWidth: Double,
+        leftStackHeight hL: Double,
+        rightStackHeight hR: Double
+    ) -> OpenBlockShape {
+        let nl = Self.blockLayers
+        let ns = Self.stationCount
+        let totalVerts = (nl + 1) * ns
+        let deg = Double.pi / 180.0
+        // Scala centimetri ↔ unità scena (`pageHeight = 2.0` corrisponde a `22.6 cm`)
+        let cm = 2.0 / 22.6
+
+        let totalH = max(1e-4, hL + hR)
+        let q = (hR - hL) / totalH
+        let hi = max(hL, hR)
+        let lop = smoothstep(0.25, 1.0, abs(q))
+        let depth = min(0.95 * cm, lerp(0.42 * hi + 0.10 * cm, 0.30 * hi + 0.12 * cm, lop))
+        let zg = max(0.02 * cm, hi - depth + 0.02 * cm)
+
+        func solveSide(h: Double) -> (X: [Double], Z: [Double], A: [Double], foot: Double) {
+            var sx = [Double](repeating: 0, count: totalVerts)
+            var sz = [Double](repeating: 0, count: totalVerts)
+            var sa = [Double](repeating: 0, count: totalVerts)
+
+            let isThick = h >= hi - 1e-6
+            let top = max(h, 0.002)
+            let drop = top - zg
+            let aTop: Double
+            if drop > 0 {
+                let denom = max(0.62 * cm, 0.75 * drop + 0.30 * cm)
+                aTop = acos(min(max(1.0 - drop / denom, 0.18), 1.0))
+            } else {
+                aTop = lerp(20.0, -26.0, smoothstep(0.0, 1.6 * cm, -drop)) * deg
+            }
+            let aLow = 7.0 * deg
+
+            // Lungo l'arco del dorso dall'apertura (l = nl) giù fino al piatto (l = 0)
+            var startX = [Double](repeating: 0, count: nl + 1)
+            var startZ = [Double](repeating: 0, count: nl + 1)
+            let dv = top / Double(nl)
+            func angAt(_ v: Double) -> Double {
+                aLow + (max(aTop, isThick ? 20.0 * deg : 8.0 * deg) - aLow) * pow(v, 0.62)
+            }
+            startX[nl] = 0.0
+            startZ[nl] = zg
+            var ax = 0.0
+            var az = zg
+            for l in stride(from: nl - 1, through: 0, by: -1) {
+                let a = angAt((Double(l) + 0.5) / Double(nl))
+                ax += dv * sin(a)
+                az -= dv * cos(a)
+                startX[l] = ax
+                startZ[l] = az
+            }
+
+            let zf = startZ[0]
+            let footZ = max(0.012 * cm, zg - top)
+            let high = smoothstep(0.012 * cm, 0.40 * cm, footZ)
+
+            for l in 0...nl {
+                let v = Double(l) / Double(nl)
+                let x0 = startX[l]
+                let z0 = startZ[l] - (zf - footZ) * (1.0 - v)
+                let z1 = v * top + 0.012 * cm
+                let a0 = (l == nl) ? aTop : min(angAt(v), lerp(angAt(v), aTop, max(v * v, high)))
+                let rise = abs(z1 - z0)
+                let len = 0.24 * cm + 0.30 * rise + 0.09 * v * top + 0.32 * max(0.0, z0 - z1)
+                let swell = 0.036 * v * min(1.0, top / (1.2 * cm))
+                solveLeafCurve(
+                    into: &sx,
+                    intoZ: &sz,
+                    intoA: &sa,
+                    offset: l * ns,
+                    width: pageWidth,
+                    x0: x0,
+                    z0: z0,
+                    a0: a0,
+                    z1: z1,
+                    len: len,
+                    droop: swell
+                )
+            }
+            return (sx, sz, sa, sx[0])
+        }
+
+        let rSide = solveSide(h: hR)
+        let lSide = solveSide(h: hL)
+        let topIdx = nl * ns
+        let outerBottomR = rSide.X[ns - 1]
+        let outerBottomL = lSide.X[ns - 1]
+
+        return OpenBlockShape(
+            layers: nl,
+            stationsCount: ns,
+            rightX: rSide.X,
+            rightZ: rSide.Z,
+            rightA: rSide.A,
+            leftX: lSide.X,
+            leftZ: lSide.Z,
+            leftA: lSide.A,
+            footRight: rSide.foot,
+            footLeft: lSide.foot,
+            outerBottomRightX: outerBottomR,
+            outerBottomLeftX: outerBottomL,
+            gutterX: rSide.X[topIdx],
+            gutterZ: rSide.Z[topIdx],
+            leftHeight: hL,
+            rightHeight: hR
+        )
+    }
+
+    // MARK: - Compatibility Helpers
+
+    func sharedGutterZ(leftStackHeight: Double, rightStackHeight: Double) -> Double {
+        let block = solveOpenBlock(pageWidth: 1.35, leftStackHeight: leftStackHeight, rightStackHeight: rightStackHeight)
+        return block.gutterZ
+    }
+
+    func foreEdgeFan(stackHeight: Double) -> Double {
+        stackHeight * (profile.edgeFlare * 1.45)
+    }
+
+    func spineArchFoot(stackHeight: Double) -> Double {
+        min(stackHeight * 0.36, 0.14)
+    }
+
     func stackSurfaceZ(
         normalizedX u: Double,
         pageWidth: Double,
-        stackHeight: Double
+        stackHeight: Double,
+        oppositeStackHeight: Double? = nil
     ) -> Double {
         let clamped = min(max(u, 0.0), 1.0)
-        let rise = 1.0 - exp(-clamped * 7.5)
-        let arch = sin(pow(clamped, 0.76) * Double.pi) * (pageWidth * 0.032)
-        return max(0.0, stackHeight * (0.45 + 0.55 * rise) + arch)
+        let opp = oppositeStackHeight ?? stackHeight
+        let block = solveOpenBlock(pageWidth: pageWidth, leftStackHeight: opp, rightStackHeight: stackHeight)
+        let o = block.topLayerOffset
+        let targetX = clamped * pageWidth
+        var idx = 0
+        while idx < Self.horizontalSegments - 1 && block.rightX[o + idx + 1] < targetX {
+            idx += 1
+        }
+        let x0 = block.rightX[o + idx]
+        let x1 = block.rightX[o + idx + 1]
+        let frac = min(max((targetX - x0) / max(x1 - x0, 1e-6), 0.0), 1.0)
+        return lerp(block.rightZ[o + idx], block.rightZ[o + idx + 1], frac)
     }
 
-    /// Genera i vertici e le normali per una pagina ferma appoggiata sul lato destro (`side = 1`) o sinistro (`side = -1`).
+    // MARK: - Resting Top Page Geometry
+
     func restingGeometry(
         side: Double,
         pageWidth: Double,
         pageHeight: Double,
-        stackHeight: Double
+        block: OpenBlockShape
     ) -> LeafMeshGeometry {
         let count = Self.stationCount * Self.rowCount
         var positions = [SIMD3<Float>](repeating: .zero, count: count)
+        let o = block.topLayerOffset
+        let xs = side > 0 ? block.rightX : block.leftX
+        let zs = side > 0 ? block.rightZ : block.leftZ
 
         for j in 0..<Self.rowCount {
             let y = (rows[j] - 0.5) * pageHeight
             for i in 0..<Self.stationCount {
-                let u = stations[i]
-                let x = side * u * pageWidth
-                let z = stackSurfaceZ(normalizedX: u, pageWidth: pageWidth, stackHeight: stackHeight)
+                let x = side * xs[o + i]
+                let z = zs[o + i]
                 positions[j * Self.stationCount + i] = SIMD3<Float>(Float(x), Float(y), Float(z))
             }
         }
@@ -184,7 +475,21 @@ struct LeafMeshPhysics: Sendable {
         return LeafMeshGeometry(positions: positions, normals: normals)
     }
 
-    // MARK: - Curved 3D Paper Block Skirts (Fore-Edge, Top, Bottom)
+    func restingGeometry(
+        side: Double,
+        pageWidth: Double,
+        pageHeight: Double,
+        stackHeight: Double,
+        oppositeStackHeight: Double? = nil
+    ) -> LeafMeshGeometry {
+        let opp = oppositeStackHeight ?? stackHeight
+        let block = side > 0
+            ? solveOpenBlock(pageWidth: pageWidth, leftStackHeight: opp, rightStackHeight: stackHeight)
+            : solveOpenBlock(pageWidth: pageWidth, leftStackHeight: stackHeight, rightStackHeight: opp)
+        return restingGeometry(side: side, pageWidth: pageWidth, pageHeight: pageHeight, block: block)
+    }
+
+    // MARK: - Multi-Layer Curved Paper Block Skirts (Head, Tail & Concave Fanned Fore-Edge)
 
     struct BlockMeshData: Sendable {
         let positions: [SIMD3<Float>]
@@ -193,167 +498,190 @@ struct LeafMeshPhysics: Sendable {
         let indices: [UInt32]
     }
 
-    /// Costruisce le 3 facce curve del blocco pagine solido (bordo inferiore, superiore ed esterno)
-    /// partendo esattamente dal profilo `stackSurfaceZ` fino alla base `z = 0`:
-    /// nessuna scatola piatta sporge mai attraverso il testo e la spina mostra uno spessore reale e scolpito.
+    /// Costruisce tutte le facce curve multistrato (`NLAY × NARC`) del blocco pagine (testa, piede e taglio a ventaglio),
+    /// esattamente come `layEdges()` di Folio: ogni foglio segue la propria curva reale fino al bordo svasato!
     func restingBlockSkirts(
         side: Double,
         pageWidth: Double,
         pageHeight: Double,
-        stackHeight: Double
+        block: OpenBlockShape
     ) -> BlockMeshData {
         var positions: [SIMD3<Float>] = []
         var normals: [SIMD3<Float>] = []
         var texCoords: [SIMD2<Float>] = []
         var indices: [UInt32] = []
 
-        let halfH = pageHeight * 0.5
-        let baseZ: Double = 0.0
+        let nl = block.layers
+        let ns = block.stationsCount
+        let halfH = Float(pageHeight * 0.5)
+        let xs = side > 0 ? block.rightX : block.leftX
+        let zs = side > 0 ? block.rightZ : block.leftZ
 
-        func addQuadStrip(
-            topPoints: [SIMD3<Float>],
-            bottomPoints: [SIMD3<Float>],
-            normal: SIMD3<Float>,
-            uValues: [Float],
-            reverseWinding: Bool
-        ) {
-            let startVertex = UInt32(positions.count)
-            for k in 0..<topPoints.count {
-                positions.append(bottomPoints[k])
-                normals.append(normal)
-                texCoords.append(SIMD2<Float>(0.0, uValues[k]))
-
-                positions.append(topPoints[k])
-                normals.append(normal)
-                texCoords.append(SIMD2<Float>(1.0, uValues[k]))
+        func addGrid(y: Float, normal: SIMD3<Float>, flipWinding: Bool) {
+            let baseIdx = UInt32(positions.count)
+            for l in 0...nl {
+                let vLayer = Float(l) / Float(nl)
+                for i in 0..<ns {
+                    let o = l * ns + i
+                    positions.append(SIMD3<Float>(Float(side * xs[o]), y, Float(zs[o])))
+                    normals.append(normal)
+                    texCoords.append(SIMD2<Float>(vLayer, Float(stations[i])))
+                }
             }
-
-            for k in 0..<(topPoints.count - 1) {
-                let b0 = startVertex + UInt32(k * 2)
-                let t0 = b0 + 1
-                let b1 = b0 + 2
-                let t1 = b0 + 3
-                if reverseWinding {
-                    indices.append(contentsOf: [b0, t1, b1, b0, t0, t1])
-                } else {
-                    indices.append(contentsOf: [b0, b1, t1, b0, t1, t0])
+            for l in 0..<nl {
+                for i in 0..<(ns - 1) {
+                    let a = baseIdx + UInt32(l * ns + i)
+                    let b = a + 1
+                    let c = a + UInt32(ns)
+                    let d = c + 1
+                    if flipWinding {
+                        indices.append(contentsOf: [a, d, b, a, c, d])
+                    } else {
+                        indices.append(contentsOf: [a, b, d, a, d, c])
+                    }
                 }
             }
         }
 
-        // 1. Bordo inferiore curvo (y = -halfH, normale verso -Y)
-        var bottomTopPts: [SIMD3<Float>] = []
-        var bottomBasePts: [SIMD3<Float>] = []
-        var edgeUVs: [Float] = []
-        for i in 0..<Self.stationCount {
-            let u = stations[i]
-            let x = Float(side * u * pageWidth)
-            let z = Float(stackSurfaceZ(normalizedX: u, pageWidth: pageWidth, stackHeight: stackHeight))
-            bottomTopPts.append(SIMD3<Float>(x, Float(-halfH), z))
-            bottomBasePts.append(SIMD3<Float>(x, Float(-halfH), Float(baseZ)))
-            edgeUVs.append(Float(u))
-        }
-        addQuadStrip(
-            topPoints: bottomTopPts,
-            bottomPoints: bottomBasePts,
-            normal: SIMD3<Float>(0, -1, 0),
-            uValues: edgeUVs,
-            reverseWinding: side < 0
-        )
+        // 1. Piede curvo multistrato (y = -halfH, rivolto al lettore)
+        addGrid(y: -halfH, normal: SIMD3<Float>(0, -1, 0), flipWinding: side < 0)
+        // 2. Testa curva multistrato (y = +halfH)
+        addGrid(y: halfH, normal: SIMD3<Float>(0, 1, 0), flipWinding: side > 0)
 
-        // 2. Bordo superiore curvo (y = +halfH, normale verso +Y)
-        var topTopPts: [SIMD3<Float>] = []
-        var topBasePts: [SIMD3<Float>] = []
-        for i in 0..<Self.stationCount {
-            let u = stations[i]
-            let x = Float(side * u * pageWidth)
-            let z = Float(stackSurfaceZ(normalizedX: u, pageWidth: pageWidth, stackHeight: stackHeight))
-            topTopPts.append(SIMD3<Float>(x, Float(halfH), z))
-            topBasePts.append(SIMD3<Float>(x, Float(halfH), Float(baseZ)))
-        }
-        addQuadStrip(
-            topPoints: topTopPts,
-            bottomPoints: topBasePts,
-            normal: SIMD3<Float>(0, 1, 0),
-            uValues: edgeUVs,
-            reverseWinding: side > 0
-        )
+        // 3. Taglio esterno (fore-edge) curvo concavo a ventaglio (`nl + 1` strati lungo la curva reale dei fogli!)
+        let foreStart = UInt32(positions.count)
+        let lastStation = ns - 1
+        for l in 0...nl {
+            let o = l * ns + lastStation
+            let lPrev = max(0, l - 1) * ns + lastStation
+            let lNext = min(nl, l + 1) * ns + lastStation
+            let tx = Float(side * (xs[lNext] - xs[lPrev]))
+            let tz = Float(zs[lNext] - zs[lPrev])
+            let len = max(hypot(tx, tz), 1e-5)
+            // Normale uscente perpendicolare alla curva del taglio a ventaglio
+            let fn = side > 0
+                ? simd_normalize(SIMD3<Float>(tz / len, 0, -tx / len))
+                : simd_normalize(SIMD3<Float>(-tz / len, 0, tx / len))
+            let x = Float(side * xs[o])
+            let z = Float(zs[o])
+            let vLayer = Float(l) / Float(nl)
 
-        // 3. Taglio esterno (fore-edge) svasato come un blocco reale di centinaia di fogli
-        let outerZ = Float(stackSurfaceZ(normalizedX: 1.0, pageWidth: pageWidth, stackHeight: stackHeight))
-        let outerTopX = Float(side * pageWidth)
-        // Svasatura visibile dalla prospettiva del lettore per mostrare lo spessore stratificato del volume
-        let outerBottomX = Float(side * (pageWidth + stackHeight * 0.44))
-        let foreTopPts = [
-            SIMD3<Float>(outerTopX, Float(-halfH), outerZ),
-            SIMD3<Float>(outerTopX, Float(halfH), outerZ)
-        ]
-        let foreBasePts = [
-            SIMD3<Float>(outerBottomX, Float(-halfH), Float(baseZ)),
-            SIMD3<Float>(outerBottomX, Float(halfH), Float(baseZ))
-        ]
-        addQuadStrip(
-            topPoints: foreTopPts,
-            bottomPoints: foreBasePts,
-            normal: simd_normalize(SIMD3<Float>(Float(side), 0, 0.08)),
-            uValues: [0.0, 1.0],
-            reverseWinding: side < 0
-        )
+            positions.append(SIMD3<Float>(x, -halfH, z))
+            normals.append(fn)
+            texCoords.append(SIMD2<Float>(vLayer, 0.0))
+
+            positions.append(SIMD3<Float>(x, halfH, z))
+            normals.append(fn)
+            texCoords.append(SIMD2<Float>(vLayer, 1.0))
+        }
+
+        for l in 0..<nl {
+            let a = foreStart + UInt32(l * 2)
+            let b = a + 1
+            let c = a + 2
+            let d = a + 3
+            if side > 0 {
+                indices.append(contentsOf: [a, b, d, a, d, c])
+            } else {
+                indices.append(contentsOf: [a, d, b, a, c, d])
+            }
+        }
 
         return BlockMeshData(positions: positions, normals: normals, texCoords: texCoords, indices: indices)
     }
 
-    // MARK: - Dynamic Turning Leaf Geometry
+    func restingBlockSkirts(
+        side: Double,
+        pageWidth: Double,
+        pageHeight: Double,
+        stackHeight: Double,
+        oppositeStackHeight: Double? = nil
+    ) -> BlockMeshData {
+        let opp = oppositeStackHeight ?? stackHeight
+        let block = side > 0
+            ? solveOpenBlock(pageWidth: pageWidth, leftStackHeight: opp, rightStackHeight: stackHeight)
+            : solveOpenBlock(pageWidth: pageWidth, leftStackHeight: stackHeight, rightStackHeight: opp)
+        return restingBlockSkirts(side: side, pageWidth: pageWidth, pageHeight: pageHeight, block: block)
+    }
 
-    /// Calcola la mesh 3D completa del foglio in movimento con catena incernierata,
-    /// collisione con le pile e arrotolamento conico.
+    // MARK: - Dynamic Turning Leaf Geometry (Zero Landing Drift + Constant Anti-Z-Fight Clearance)
+
     func computeGeometry(
         parameters: LeafTurnParameters,
         pageWidth: Double,
         pageHeight: Double,
         rightStackHeight: Double,
-        leftStackHeight: Double
+        leftStackHeight: Double,
+        cachedBlock: OpenBlockShape? = nil,
+        includeFlightClearance: Bool = true
     ) -> LeafMeshGeometry {
         let t = min(max(parameters.progress, 0.0), 1.0)
         let nc = Self.stationCount
         let nr = Self.rowCount
+        let block = cachedBlock ?? solveOpenBlock(pageWidth: pageWidth, leftStackHeight: leftStackHeight, rightStackHeight: rightStackHeight)
+        let o = block.topLayerOffset
 
-        // 1. Profili di riposo (destro e sinistro) e relativi angoli tangenti
         var rightX = [Double](repeating: 0, count: nc)
         var rightZ = [Double](repeating: 0, count: nc)
         var leftX = [Double](repeating: 0, count: nc)
         var leftZ = [Double](repeating: 0, count: nc)
         var rightAngles = [Double](repeating: 0, count: nc)
         var leftAngles = [Double](repeating: 0, count: nc)
+        var rightDX = [Double](repeating: 0, count: nc)
+        var rightDZ = [Double](repeating: 0, count: nc)
+        var leftDX = [Double](repeating: 0, count: nc)
+        var leftDZ = [Double](repeating: 0, count: nc)
 
         for i in 0..<nc {
-            let u = stations[i]
-            rightX[i] = u * pageWidth
-            rightZ[i] = stackSurfaceZ(normalizedX: u, pageWidth: pageWidth, stackHeight: rightStackHeight)
-            leftX[i] = -u * pageWidth
-            leftZ[i] = stackSurfaceZ(normalizedX: u, pageWidth: pageWidth, stackHeight: leftStackHeight)
+            rightX[i] = block.rightX[o + i]
+            rightZ[i] = block.rightZ[o + i]
+            rightAngles[i] = block.rightA[o + i]
+            leftX[i] = -block.leftX[o + i]
+            leftZ[i] = block.leftZ[o + i]
+            // Specchia l'angolo tangente dal lato destro verso -X
+            leftAngles[i] = Double.pi - block.leftA[o + i]
         }
 
-        for i in 0..<nc {
-            let a = max(0, i - 1)
-            let b = min(nc - 1, i + 1)
-            rightAngles[i] = atan2(rightZ[b] - rightZ[a], max(rightX[b] - rightX[a], 1e-6))
-            // Sul lato sinistro la direzione dal dorso verso il bordo punta verso -X (angolo ≈ π)
-            leftAngles[i] = atan2(leftZ[b] - leftZ[a], min(leftX[b] - leftX[a], -1e-6))
-            if leftAngles[i] < 0 {
-                leftAngles[i] += Double.pi * 2.0
+        var irx = rightX[0], irz = rightZ[0]
+        var ilx = leftX[0], ilz = leftZ[0]
+        for i in 1..<nc {
+            let ds = (stations[i] - stations[i - 1]) * pageWidth
+            let mr = 0.5 * (rightAngles[i - 1] + rightAngles[i])
+            irx += cos(mr) * ds
+            irz += sin(mr) * ds
+            rightDX[i] = rightX[i] - irx
+            rightDZ[i] = rightZ[i] - irz
+
+            let ml = 0.5 * (leftAngles[i - 1] + leftAngles[i])
+            ilx += cos(ml) * ds
+            ilz += sin(ml) * ds
+            leftDX[i] = leftX[i] - ilx
+            leftDZ[i] = leftZ[i] - ilz
+        }
+
+        // Lookup rapido dell'altezza della pila sottostante per la collisione senza risolvere di nuovo il blocco!
+        func stackTopZ(atAbsX absX: Double, isLeft: Bool) -> Double {
+            let xs = isLeft ? block.leftX : block.rightX
+            let zs = isLeft ? block.leftZ : block.rightZ
+            var idx = 0
+            while idx < Self.horizontalSegments - 1 && xs[o + idx + 1] < absX {
+                idx += 1
             }
+            let x0 = xs[o + idx]
+            let x1 = xs[o + idx + 1]
+            let frac = min(max((absX - x0) / max(x1 - x0, 1e-6), 0.0), 1.0)
+            return lerp(zs[o + idx], zs[o + idx + 1], frac)
         }
 
-        // 2. Integrazione della catena incernierata nel dorso (BX, BZ)
         var bx = [Double](repeating: 0, count: nc)
         var bz = [Double](repeating: 0, count: nc)
         var tx = [Double](repeating: 0, count: nc)
         var tz = [Double](repeating: 0, count: nc)
 
-        let gutterClearance = pageWidth * 0.004
+        // Clearance costante positiva mentre il foglio è in volo/trascinato: ZERO Z-fighting vicino a t = 0 o t = 1!
+        let eps = includeFlightClearance ? 0.0038 : 0.0
         var x = lerp(rightX[0], leftX[0], t)
-        var z = lerp(rightZ[0], leftZ[0], t) + gutterClearance * sin(t * Double.pi)
+        var z = lerp(rightZ[0], leftZ[0], t) + eps
         var prevAngle = lerp(rightAngles[0], leftAngles[0], t)
         bx[0] = x
         bz[0] = z
@@ -367,23 +695,20 @@ struct LeafMeshPhysics: Sendable {
             z += sin(midAngle) * ds
             prevAngle = nextAngle
 
-            // Collisione morbida con la pila sottostante oltre la zona di piega del dorso
+            let cx = x + lerp(rightDX[i], leftDX[i], t)
+            var cz = z + lerp(rightDZ[i], leftDZ[i], t)
+
             if stations[i] > 0.09 {
-                let isLeftSide = x < 0
-                let normalizedAbsX = min(abs(x) / max(pageWidth, 1e-6), 1.0)
-                let stackH = isLeftSide ? leftStackHeight : rightStackHeight
-                let minZ = stackSurfaceZ(
-                    normalizedX: normalizedAbsX,
-                    pageWidth: pageWidth,
-                    stackHeight: stackH
-                ) + gutterClearance
-                if z < minZ {
-                    z = minZ
+                let isLeftSide = cx < 0
+                let minZ = stackTopZ(atAbsX: abs(cx), isLeft: isLeftSide) + eps
+                if cz < minZ {
+                    z += (minZ - cz)
+                    cz = minZ
                 }
             }
 
-            bx[i] = x
-            bz[i] = z
+            bx[i] = cx
+            bz[i] = cz
         }
 
         for i in 0..<nc {
@@ -396,7 +721,6 @@ struct LeafMeshPhysics: Sendable {
             tz[i] = dz / len
         }
 
-        // 3. Arrotolamento conico che si srotola vicino alla verticale (t = 0.5)
         let upSign = t < 0.5 ? 1.0 : -1.0
         let swap = min(1.0, abs(t - 0.5) / Self.swapRange)
         let smoothSwap = swap * swap * (3.0 - 2.0 * swap)
@@ -430,7 +754,6 @@ struct LeafMeshPhysics: Sendable {
             }
         }
 
-        // 4. Costruzione griglia vertici 3D
         var positions = [SIMD3<Float>](repeating: .zero, count: nc * nr)
         let lookupMax = Double(stationLookup.count - 2)
 
@@ -470,7 +793,6 @@ struct LeafMeshPhysics: Sendable {
                 let tanX = lerp(tx[b], tx[b + 1], hFrac)
                 let tanZ = lerp(tz[b], tz[b + 1], hFrac)
 
-                // Spostamento lungo la normale (-tanZ, +tanX) così il rotolo si solleva sempre sopra la pila
                 let finalX = baseX - tanZ * outOffset
                 let finalY = y0 + sinA * way
                 let finalZ = baseZ + tanX * outOffset
@@ -507,5 +829,10 @@ struct LeafMeshPhysics: Sendable {
 
     private func lerp(_ a: Double, _ b: Double, _ t: Double) -> Double {
         a + (b - a) * t
+    }
+
+    private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let t = min(max((x - edge0) / max(edge1 - edge0, 1e-9), 0.0), 1.0)
+        return t * t * (3.0 - 2.0 * t)
     }
 }

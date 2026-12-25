@@ -6,6 +6,7 @@
 import CoreGraphics
 import CoreText
 import Foundation
+import QuartzCore
 import SceneKit
 import SwiftUI
 
@@ -337,6 +338,9 @@ enum LibraryTextureBuilder {
         return ctx.makeImage()
     }
 
+    static let sharedWalnutTexture: CGImage? = makeWalnutTexture()
+    static let sharedBackPanelTexture: CGImage? = makeBackPanelTexture()
+
     /// Texture in legno di noce scuro a pannelli verticali per lo schienale incassato.
     static func makeBackPanelTexture(width: Int = 512, height: Int = 512) -> CGImage? {
         let cs = CGColorSpaceCreateDeviceRGB()
@@ -352,23 +356,23 @@ enum LibraryTextureBuilder {
             return nil
         }
 
-        ctx.setFillColor(CGColor(red: 0.125, green: 0.082, blue: 0.052, alpha: 1.0))
+        ctx.setFillColor(CGColor(red: 0.120, green: 0.080, blue: 0.052, alpha: 1.0))
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
 
         var rng = SeededGenerator(seed: 0x3A91_4F2D)
-        let plankCount = 8
+        let plankCount = 5
         let plankW = CGFloat(width) / CGFloat(plankCount)
         for p in 0..<plankCount {
             let x0 = CGFloat(p) * plankW
-            let shade = CGFloat(rng.nextRange(-0.014...0.014))
-            ctx.setFillColor(CGColor(red: 0.125 + shade, green: 0.082 + shade * 0.7, blue: 0.052 + shade * 0.5, alpha: 1.0))
+            let shade = CGFloat(rng.nextRange(-0.008...0.008))
+            ctx.setFillColor(CGColor(red: 0.120 + shade, green: 0.080 + shade * 0.7, blue: 0.052 + shade * 0.5, alpha: 1.0))
             ctx.fill(CGRect(x: x0, y: 0, width: plankW, height: CGFloat(height)))
 
-            // Fuga verticale sottile tra le doghe in noce
-            ctx.setFillColor(CGColor(red: 0.03, green: 0.018, blue: 0.012, alpha: 0.70))
-            ctx.fill(CGRect(x: x0, y: 0, width: 2.5, height: CGFloat(height)))
-            ctx.setFillColor(CGColor(red: 0.24, green: 0.16, blue: 0.10, alpha: 0.25))
-            ctx.fill(CGRect(x: x0 + 2.5, y: 0, width: 1.5, height: CGFloat(height)))
+            // Fuga verticale morbida tra le pannellature larghe in noce
+            ctx.setFillColor(CGColor(red: 0.03, green: 0.018, blue: 0.012, alpha: 0.34))
+            ctx.fill(CGRect(x: x0, y: 0, width: 1.8, height: CGFloat(height)))
+            ctx.setFillColor(CGColor(red: 0.24, green: 0.16, blue: 0.10, alpha: 0.10))
+            ctx.fill(CGRect(x: x0 + 1.8, y: 0, width: 1.2, height: CGFloat(height)))
         }
 
         for i in 0..<96 {
@@ -516,11 +520,77 @@ enum LibraryTextureBuilder {
     }
 }
 
+// MARK: - Lock-Protected Render Thread Bridge (Zero Main-Thread SCNTransaction Deadlock)
+
+private final class LibraryRenderBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    var baseCameraPos = SIMD3<Double>(-0.22, 0.96, 10.6)
+    var lookTargetYOffset: Double = 0.86
+    var targetParallax = SIMD2<Double>(0, 0)
+    var currentParallax = SIMD2<Double>(0, 0)
+    var targetScrollY: Double = 0.0
+    var currentScrollY: Double = 0.0
+    var isLampLit: Bool = true
+    nonisolated(unsafe) var cameraNode: SCNNode?
+    nonisolated(unsafe) var keyLightNode: SCNNode?
+
+    func setTargets(parallax: SIMD2<Double>? = nil, scrollY: Double? = nil, lampLit: Bool? = nil) {
+        lock.lock()
+        if let parallax { targetParallax = parallax }
+        if let scrollY { targetScrollY = scrollY }
+        if let lampLit { isLampLit = lampLit }
+        lock.unlock()
+    }
+
+    func stepOnRenderThread(at time: TimeInterval) {
+        lock.lock()
+        let dp = targetParallax - currentParallax
+        let ds = targetScrollY - currentScrollY
+        let cameraMoved = abs(dp.x) > 0.0004 || abs(dp.y) > 0.0004 || abs(ds) > 0.0004
+        if cameraMoved {
+            currentParallax += dp * 0.10
+            currentScrollY += ds * 0.14
+        }
+        let camPos = baseCameraPos
+        let lookY = lookTargetYOffset
+        let curP = currentParallax
+        let curS = currentScrollY
+        let lit = isLampLit
+        let camNode = cameraNode
+        let keyNode = keyLightNode
+        lock.unlock()
+
+        // Mutazioni dirette sul render thread SceneKit: zero DispatchQueue.main.async e zero __psynch_rw_wrlock!
+        if cameraMoved, let camNode, let keyNode {
+            camNode.position = SCNVector3(
+                camPos.x + curP.x,
+                camPos.y + curP.y + curS,
+                camPos.z
+            )
+            camNode.look(
+                at: SCNVector3(
+                    curP.x * 0.25,
+                    lookY + curP.y * 0.18 + curS,
+                    0.0
+                )
+            )
+            keyNode.position = SCNVector3(4.2, 3.2 + curS, 6.2)
+            keyNode.look(at: SCNVector3(-0.2, 0.7 + curS, 0.0))
+        }
+
+        if lit, let keyNode {
+            let flicker = 0.97 + 0.02 * sin(time * 5.6) + 0.01 * sin(time * 11.4 + 0.8)
+            keyNode.light?.intensity = CGFloat(460.0 * flicker)
+        }
+    }
+}
+
 // MARK: - Eye-Level POV Real-Only 3D Library Controller
 
 @MainActor
 final class Library3DSceneController: NSObject, SCNSceneRendererDelegate {
     let scene = SCNScene()
+    private let renderBridge = LibraryRenderBridge()
 
     private weak var scnView: SCNView?
     private let shelvesRoot = SCNNode()
@@ -531,20 +601,33 @@ final class Library3DSceneController: NSObject, SCNSceneRendererDelegate {
     private let rakingLightNode = SCNNode()
     private let ambientLightNode = SCNNode()
 
-    private let walnutTex = LibraryTextureBuilder.makeWalnutTexture()
-    private let backPanelTex = LibraryTextureBuilder.makeBackPanelTexture()
-    private let pageEdgeTex = BookPageTextureBuilder.makePageEdgeTexture()
+    private let walnutTex = LibraryTextureBuilder.sharedWalnutTexture
+    private let backPanelTex = LibraryTextureBuilder.sharedBackPanelTexture
+    private let pageEdgeTex = BookPageTextureBuilder.sharedEdgeTexture
 
-    private var entriesByNodeName: [String: LibraryEntry] = [:]
-    private var restingZByNodeName: [String: Float] = [:]
+    private struct ShelfBookItem {
+        let entry: LibraryEntry
+        let shelfID: String
+        let nodeName: String
+        let node: SCNNode
+        let thickness: Double
+        let coverWidth: Double
+        let height: Double
+        let floorY: Double
+        var restingZ: Float
+    }
+
+    private var itemsByNodeName: [String: ShelfBookItem] = [:]
+    private var itemsByShelfID: [String: [ShelfBookItem]] = [:]
+    private var focusedEntryIDByShelf: [String: String] = [:]
     private var hoveredNodeName: String?
     private var lastSignature: String = ""
     private var lastIsLampLit: Bool = true
     private var isLampLit: Bool = true
 
-    // Camera POV: leggermente angolata per scolpire nervi e rilievi in noce massello
-    private var baseCameraPos = SIMD3<Double>(-0.56, 0.88, 5.25)
-    private var lookTargetYOffset: Double = 0.68
+    // Ottica fotografica teleobiettivo (FOV 19°, stile 100mm da studio come Folio): zero distorsione da "cubo 3D"!
+    private var baseCameraPos = SIMD3<Double>(-0.22, 0.96, 10.6)
+    private var lookTargetYOffset: Double = 0.86
     private var targetParallax = SIMD2<Double>(0, 0)
     private var currentParallax = SIMD2<Double>(0, 0)
 
@@ -553,20 +636,23 @@ final class Library3DSceneController: NSObject, SCNSceneRendererDelegate {
     private var targetScrollY: Double = 0.0
     private var currentScrollY: Double = 0.0
 
+    var fileURLProvider: ((LibraryEntry) -> URL)?
     var onHoverEntry: ((LibraryEntry?) -> Void)?
     var onSelectBook: ((LibraryEntry) -> Void)?
     var onToggleLamp: (() -> Void)?
 
-    // Geometria architettonica dello scaffale in noce
-    private let shelfSpanWidth: Double = 14.0
-    private let shelfDepth: Double = 1.05
+    // Geometria architettonica dello scaffale in noce (mensola profonda per accogliere il libro frontale)
+    private let shelfSpanWidth: Double = 18.0
+    private let shelfDepth: Double = 1.65
     private let shelfThickness: Double = 0.16
-    private let rowSpacing: Double = 2.18
-    private let maxContentWidth: Double = 5.6
+    private let rowSpacing: Double = 2.38
 
     override init() {
         super.init()
         setupScene()
+        renderBridge.cameraNode = cameraNode
+        renderBridge.keyLightNode = keyLightNode
+        renderBridge.setTargets(parallax: targetParallax, scrollY: targetScrollY, lampLit: isLampLit)
     }
 
     func attach(to view: SCNView) {
@@ -575,10 +661,16 @@ final class Library3DSceneController: NSObject, SCNSceneRendererDelegate {
         view.pointOfView = cameraNode
         view.delegate = self
         view.rendersContinuously = true
+        view.preferredFramesPerSecond = 60
         view.antialiasingMode = .multisampling4X
         view.autoenablesDefaultLighting = false
         view.isPlaying = true
-        view.backgroundColor = platformColor(r: 0.075, g: 0.05, b: 0.035, a: 1.0)
+        view.backgroundColor = platformColor(r: 0.09, g: 0.068, b: 0.052, a: 1.0)
+    }
+
+    func pauseForTransition() {
+        scnView?.isPlaying = false
+        scnView?.rendersContinuously = false
     }
 
     func sync(
@@ -612,52 +704,56 @@ final class Library3DSceneController: NSObject, SCNSceneRendererDelegate {
     // MARK: - Scene Setup
 
     private func setupScene() {
-        scene.background.contents = platformColor(r: 0.072, g: 0.048, b: 0.034, a: 1.0)
+        scene.background.contents = platformColor(r: 0.09, g: 0.068, b: 0.052, a: 1.0)
+        scene.lightingEnvironment.contents = ScriptoriumMaterials.environmentMap
+        scene.lightingEnvironment.intensity = isLampLit ? 0.22 : 0.09
         scene.rootNode.addChildNode(shelvesRoot)
         shelvesRoot.addChildNode(architectureContainer)
         shelvesRoot.addChildNode(booksContainer)
 
         let camera = SCNCamera()
-        camera.fieldOfView = 36
-        camera.zNear = 0.2
-        camera.zFar = 32
-        camera.wantsHDR = false
+        camera.fieldOfView = 19
+        camera.zNear = 0.5
+        camera.zFar = 45
+        camera.wantsHDR = true
+        camera.wantsExposureAdaptation = false
+        camera.exposureOffset = -0.02
         cameraNode.camera = camera
         cameraNode.position = SCNVector3(baseCameraPos.x, baseCameraPos.y, baseCameraPos.z)
         cameraNode.look(at: SCNVector3(0.0, lookTargetYOffset, 0.0))
         scene.rootNode.addChildNode(cameraNode)
 
-        // Luce calda principale da sinistra-alto (effetto finestra / lampada dello scriptorium)
+        // Luce calda morbida da destra-alto (stile lampada a olio da studio, proietta ombre naturali a sinistra!)
         let keyLight = SCNLight()
         keyLight.type = .spot
-        keyLight.color = platformColor(r: 1.0, g: 0.90, b: 0.72, a: 1.0)
-        keyLight.intensity = 960
-        keyLight.spotInnerAngle = 52
-        keyLight.spotOuterAngle = 114
+        keyLight.color = platformColor(r: 1.0, g: 0.91, b: 0.76, a: 1.0)
+        keyLight.intensity = 460
+        keyLight.spotInnerAngle = 44
+        keyLight.spotOuterAngle = 98
         keyLight.castsShadow = true
-        keyLight.shadowMapSize = CGSize(width: 2048, height: 2048)
-        keyLight.shadowRadius = 4.5
-        keyLight.shadowColor = platformColor(r: 0.04, g: 0.02, b: 0.01, a: 0.56)
+        keyLight.shadowMode = .forward
+        keyLight.shadowMapSize = CGSize(width: 1024, height: 1024)
+        keyLight.shadowRadius = 4.2
+        keyLight.shadowColor = platformColor(r: 0.04, g: 0.025, b: 0.015, a: 0.46)
         keyLightNode.light = keyLight
-        keyLightNode.position = SCNVector3(-3.6, 3.0, 4.4)
-        keyLightNode.look(at: SCNVector3(0.15, 0.5, 0.0))
+        keyLightNode.position = SCNVector3(4.2, 3.2, 6.2)
+        keyLightNode.look(at: SCNVector3(-0.2, 0.7, 0.0))
         scene.rootNode.addChildNode(keyLightNode)
 
-        // Luce radente calda da destra per scolpire nervi e bordi della targhetta d'ottone
+        // Riempimento morbido da sinistra (luce finestra soffusa dello scriptorium)
         let raking = SCNLight()
         raking.type = .directional
-        raking.color = platformColor(r: 0.98, g: 0.86, b: 0.66, a: 1.0)
-        raking.intensity = 220
+        raking.color = platformColor(r: 0.96, g: 0.90, b: 0.80, a: 1.0)
+        raking.intensity = 120
         rakingLightNode.light = raking
-        rakingLightNode.position = SCNVector3(4.2, 1.2, 2.8)
-        rakingLightNode.look(at: SCNVector3(0, 0.4, 0))
+        rakingLightNode.position = SCNVector3(-4.5, 2.0, 4.0)
+        rakingLightNode.look(at: SCNVector3(0, 0.6, 0))
         scene.rootNode.addChildNode(rakingLightNode)
 
-        // Luce ambiente calda per ombre profonde ma leggibili sullo sfondo vuoto
         let ambient = SCNLight()
         ambient.type = .ambient
-        ambient.color = platformColor(r: 0.90, g: 0.82, b: 0.70, a: 1.0)
-        ambient.intensity = 320
+        ambient.color = platformColor(r: 0.92, g: 0.85, b: 0.74, a: 1.0)
+        ambient.intensity = 105
         ambientLightNode.light = ambient
         scene.rootNode.addChildNode(ambientLightNode)
 
@@ -673,289 +769,329 @@ final class Library3DSceneController: NSObject, SCNSceneRendererDelegate {
     ) {
         architectureContainer.childNodes.forEach { $0.removeFromParentNode() }
         booksContainer.childNodes.forEach { $0.removeFromParentNode() }
-        entriesByNodeName.removeAll()
-        restingZByNodeName.removeAll()
+        itemsByNodeName.removeAll()
+        itemsByShelfID.removeAll()
         hoveredNodeName = nil
 
         let woodMat = SCNMaterial()
-        woodMat.lightingModel = .lambert
+        woodMat.lightingModel = .physicallyBased
         woodMat.diffuse.contents = walnutTex ?? platformColor(r: 0.28, g: 0.175, b: 0.105, a: 1.0)
-
-        let woodDarkMat = SCNMaterial()
-        woodDarkMat.lightingModel = .lambert
-        woodDarkMat.diffuse.contents = walnutTex ?? platformColor(r: 0.18, g: 0.11, b: 0.065, a: 1.0)
-        woodDarkMat.multiply.contents = platformColor(r: 0.68, g: 0.62, b: 0.56, a: 1.0)
+        woodMat.normal.contents = ScriptoriumMaterials.walnutNormalMap
+        woodMat.normal.intensity = 0.32
+        woodMat.roughness.contents = ScriptoriumMaterials.walnutRoughnessMap
+        woodMat.metalness.contents = 0.0
+        woodMat.normal.wrapS = .repeat; woodMat.normal.wrapT = .repeat
+        woodMat.roughness.wrapS = .repeat; woodMat.roughness.wrapT = .repeat
 
         let backMat = SCNMaterial()
-        backMat.lightingModel = .lambert
-        backMat.diffuse.contents = backPanelTex ?? platformColor(r: 0.10, g: 0.065, b: 0.042, a: 1.0)
+        backMat.lightingModel = .physicallyBased
+        backMat.diffuse.contents = backPanelTex ?? platformColor(r: 0.12, g: 0.085, b: 0.06, a: 1.0)
         backMat.diffuse.wrapS = .repeat
         backMat.diffuse.wrapT = .repeat
-        backMat.diffuse.contentsTransform = SCNMatrix4MakeScale(4.0, 2.5, 1.0)
+        backMat.diffuse.contentsTransform = SCNMatrix4MakeScale(4.5, 2.5, 1.0)
+        backMat.normal.contents = ScriptoriumMaterials.walnutNormalMap
+        backMat.normal.intensity = 0.22
+        backMat.normal.wrapS = .repeat; backMat.normal.wrapT = .repeat
+        backMat.roughness.contents = 0.88
+        backMat.metalness.contents = 0.0
 
         let validShelfIDs = Set(shelves.map(\.id))
 
-        // Fondo continuo in noce scurissimo dietro tutti gli scaffali reali
-        let totalBackHeight = max(12.0, Double(shelves.count + 2) * rowSpacing)
+        // Fondo continuo in noce caldo dietro tutti gli scaffali reali
+        let totalBackHeight = max(14.0, Double(shelves.count + 2) * rowSpacing)
         let backCenterY = -Double(max(0, shelves.count - 1)) * rowSpacing * 0.5
         let backGeo = SCNBox(width: shelfSpanWidth, height: totalBackHeight, length: 0.08, chamferRadius: 0)
         backGeo.materials = [backMat]
         let backNode = SCNNode(geometry: backGeo)
-        backNode.position = SCNVector3(0, backCenterY, -shelfDepth * 0.62)
+        backNode.position = SCNVector3(0, backCenterY, -shelfDepth * 0.54)
         architectureContainer.addChildNode(backNode)
 
-        // Spalle laterali in noce massello che inquadrano la campata reale dello Scriptorium
-        let sideColumnX = 3.25
-        let pilasterGeo = SCNBox(width: 0.36, height: totalBackHeight, length: shelfDepth + 0.28, chamferRadius: 0.025)
-        pilasterGeo.materials = [woodDarkMat]
-        for side in [-1.0, 1.0] {
-            let pilaster = SCNNode(geometry: pilasterGeo)
-            pilaster.position = SCNVector3(side * sideColumnX, backCenterY, 0.04)
-            pilaster.castsShadow = true
-            architectureContainer.addChildNode(pilaster)
+        // Mensola superiore di chiusura solo quando ci sono 2+ scaffali (con 1 scaffale lascia aria pulita da studio!)
+        if shelves.count > 1 {
+            let topPlankGeo = SCNBox(width: shelfSpanWidth, height: shelfThickness, length: shelfDepth, chamferRadius: 0.022)
+            topPlankGeo.materials = [woodMat]
+            let topPlank = SCNNode(geometry: topPlankGeo)
+            topPlank.position = SCNVector3(0, rowSpacing, 0.0)
+            topPlank.castsShadow = true
+            architectureContainer.addChildNode(topPlank)
         }
-
-        // Cornice / mensola superiore di chiusura sopra lo scaffale 0
-        let topPlankGeo = SCNBox(
-            width: shelfSpanWidth,
-            height: shelfThickness * 1.15,
-            length: shelfDepth + 0.22,
-            chamferRadius: 0.02
-        )
-        topPlankGeo.materials = [woodMat]
-        let topPlank = SCNNode(geometry: topPlankGeo)
-        topPlank.position = SCNVector3(0, rowSpacing, 0.04)
-        topPlank.castsShadow = true
-        architectureContainer.addChildNode(topPlank)
-
-        // Costruisce una singola mensola reale per ciascuno `LibraryShelf`
-        let brassMetalMat = SCNMaterial()
-        brassMetalMat.lightingModel = .blinn
-        brassMetalMat.diffuse.contents = platformColor(r: 0.50, g: 0.37, b: 0.19, a: 1.0)
-        brassMetalMat.specular.contents = platformColor(r: 0.90, g: 0.76, b: 0.44, a: 1.0)
-        brassMetalMat.shininess = 0.32
 
         for (shelfIndex, shelf) in shelves.enumerated() {
             let plankY = -Double(shelfIndex) * rowSpacing
             let floorY = plankY + shelfThickness * 0.5
 
-            // Mensola in noce massello
+            // Mensola in noce massello con bordo smussato morbido
             let plankGeo = SCNBox(
                 width: shelfSpanWidth,
                 height: shelfThickness,
-                length: shelfDepth + 0.18,
-                chamferRadius: 0.018
+                length: shelfDepth,
+                chamferRadius: 0.022
             )
             plankGeo.materials = [woodMat]
             let plank = SCNNode(geometry: plankGeo)
-            plank.position = SCNVector3(0, plankY, 0.02)
+            plank.position = SCNVector3(0, plankY, 0.0)
             plank.castsShadow = true
             architectureContainer.addChildNode(plank)
 
-            // Raccoglie SOLO i volumi reali associati a questo scaffale
             let shelfEntries = entries.filter { entry in
                 if entry.shelfID == shelf.id { return true }
                 return shelf.id == LibraryShelf.defaultID && !validShelfIDs.contains(entry.shelfID)
             }
 
-            // Targhetta in ottone anticato sul bordo frontale della mensola
-            addBrassPlaque(
-                title: shelf.name,
-                bookCount: shelfEntries.count,
-                plankY: plankY
-            )
-
-            // Se lo scaffale è vuoto resta pulito e vuoto (nessun libro finto)
+            addBrassPlaque(title: shelf.name, bookCount: shelfEntries.count, plankY: plankY)
             guard !shelfEntries.isEmpty else { continue }
 
-            // Calcola spessori reali; se la cartella ha molti PDF li compatta delicatamente nella campata
-            let rawWidths = shelfEntries.map { 0.26 + min(max(Double($0.pageCount) / 460.0, 0.0), 1.0) * 0.22 }
-            let spacing = 0.024
-            let rawTotal = rawWidths.reduce(0, +) + Double(max(0, shelfEntries.count - 1)) * spacing
-            let widthScale = rawTotal > maxContentWidth ? (maxContentWidth / rawTotal) : 1.0
+            // Determina il libro frontale (face-out) per questo scaffale
+            if let existingFocus = focusedEntryIDByShelf[shelf.id],
+               shelfEntries.contains(where: { $0.id == existingFocus }) {
+                // mantiene il focus scelto dall'utente
+            } else if let cur = currentDocumentKey, shelfEntries.contains(where: { $0.id == cur }) {
+                focusedEntryIDByShelf[shelf.id] = cur
+            } else {
+                focusedEntryIDByShelf[shelf.id] = shelfEntries.first?.id
+            }
 
-            let scaledWidths = rawWidths.map { max(0.11, $0 * widthScale) }
-            let scaledSpacing = spacing * widthScale
-            let totalWidth = scaledWidths.reduce(0, +) + Double(max(0, shelfEntries.count - 1)) * scaledSpacing
-
-            // Centra con eleganza i volumi sulla mensola e aggiunge due discreti fermalibri in bronzo
-            let startX = -totalWidth * 0.5
-            var cursorX = startX
-
+            var shelfItems: [ShelfBookItem] = []
             for (idx, entry) in shelfEntries.enumerated() {
-                let thickness = scaledWidths[idx]
                 let hash = entry.id.utf8.reduce(0) { $0 &+ Int($1) }
-                let bookHeight = 1.56 + Double(abs(hash) % 16) * 0.012
+                let thickness = 0.22 + min(max(Double(entry.pageCount) / 480.0, 0.0), 1.0) * 0.16
+                let bookHeight = 1.68 + Double(abs(hash) % 10) * 0.012
+                let coverInfo = fileURLProvider.flatMap { BookPageTextureBuilder.cachedRealCoverInfo(forKey: entry.id, fileURL: $0(entry)) }
+                let coverAspect = coverInfo?.aspect ?? 0.68
+                let coverWidth = bookHeight * coverAspect
+
                 let isCurrent = (entry.id == currentDocumentKey)
                 let nodeName = "book_\(entry.id)"
                 let bStyle = LibraryTextureBuilder.style(for: entry.coverColorIndex)
 
-                let node = addBookVolume(
+                let node = buildBookNode(
                     name: nodeName,
-                    title: entry.title,
+                    entry: entry,
                     shelfmark: romanNumeral(for: idx + 1),
                     style: bStyle,
-                    width: thickness,
+                    thickness: thickness,
                     height: bookHeight,
-                    floorY: floorY,
-                    xCenter: cursorX + thickness * 0.5,
-                    zOffset: 0.04 + Double(abs(hash) % 3) * 0.012,
+                    coverWidth: coverWidth,
+                    realCover: coverInfo?.image,
                     isCurrent: isCurrent,
                     hasRibbon: isCurrent || !entry.bookmarks.isEmpty,
                     seed: UInt64(abs(hash) &+ 99)
                 )
-                entriesByNodeName[nodeName] = entry
-                restingZByNodeName[nodeName] = Float(node.position.z)
-                cursorX += thickness + scaledSpacing
+                booksContainer.addChildNode(node)
+
+                let item = ShelfBookItem(
+                    entry: entry,
+                    shelfID: shelf.id,
+                    nodeName: nodeName,
+                    node: node,
+                    thickness: thickness,
+                    coverWidth: coverWidth,
+                    height: bookHeight,
+                    floorY: floorY,
+                    restingZ: 0.0
+                )
+                shelfItems.append(item)
             }
 
-            // Fermalibri in bronzo anticato ai due lati dei volumi reali
-            let leftEndX = startX - 0.055
-            let rightEndX = cursorX - scaledSpacing + 0.055
-            addBookend(atX: leftEndX, floorY: floorY, facing: 1.0, material: brassMetalMat)
-            addBookend(atX: rightEndX, floorY: floorY, facing: -1.0, material: brassMetalMat)
+            itemsByShelfID[shelf.id] = shelfItems
+            layoutShelf(shelfID: shelf.id, animated: false)
+        }
+
+        // Mostra nella targhetta inferiore il volume attualmente frontale sullo scaffale principale (asincrono per non mutare @State durante updateNSView)
+        if let firstShelf = shelves.first,
+           let focusedID = focusedEntryIDByShelf[firstShelf.id],
+           let focusedItem = itemsByShelfID[firstShelf.id]?.first(where: { $0.entry.id == focusedID }) {
+            let entryToReport = focusedItem.entry
+            DispatchQueue.main.async { [weak self] in
+                self?.onHoverEntry?(entryToReport)
+            }
         }
     }
 
-    private func addBrassPlaque(title: String, bookCount: Int, plankY: Double) {
-        guard let tex = LibraryTextureBuilder.makeBrassPlaqueTexture(title: title, count: bookCount) else { return }
+    /// Dispongo i volumi sulla mensola come su `proclus381/folio`:
+    /// il libro selezionato sta **di faccia (`yaw = -π/2`)** leggermente avanzato con la sua vera copertina PDF,
+    /// mentre i compagni gli stanno accanto di dorso (`yaw = 0`), scorrendo fluidamente quando cambi selezione!
+    private func layoutShelf(shelfID: String, animated: Bool) {
+        guard var items = itemsByShelfID[shelfID], !items.isEmpty else { return }
+        let focusedID = focusedEntryIDByShelf[shelfID] ?? items[0].entry.id
+        let spineGap = 0.028
+        let faceGap = 0.08
 
+        var widths: [Double] = []
+        for item in items {
+            let isFace = (item.entry.id == focusedID)
+            widths.append(isFace ? item.coverWidth : item.thickness)
+        }
+
+        var totalWidth = widths.reduce(0, +)
+        for i in 0..<(items.count - 1) {
+            let eitherFace = (items[i].entry.id == focusedID) || (items[i + 1].entry.id == focusedID)
+            totalWidth += eitherFace ? faceGap : spineGap
+        }
+
+        var cursorX = -totalWidth * 0.5
+
+        if animated {
+            SCNTransaction.begin()
+            SCNTransaction.animationDuration = 0.42
+            SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        }
+
+        for i in 0..<items.count {
+            let isFace = (items[i].entry.id == focusedID)
+            let slotW = widths[i]
+            let xCenter = cursorX + slotW * 0.5
+            let restZ: Float = isFace ? 0.34 : -0.06
+            let yaw: Float = isFace ? -Float.pi * 0.5 : 0.0
+
+            items[i].restingZ = restZ
+            items[i].node.position = SCNVector3(xCenter, items[i].floorY + items[i].height * 0.5, Double(restZ))
+            items[i].node.eulerAngles = SCNVector3(0, yaw, 0)
+            itemsByNodeName[items[i].nodeName] = items[i]
+
+            if i < items.count - 1 {
+                let nextFace = (items[i + 1].entry.id == focusedID)
+                cursorX += slotW + ((isFace || nextFace) ? faceGap : spineGap)
+            }
+        }
+
+        if animated {
+            SCNTransaction.commit()
+        }
+        itemsByShelfID[shelfID] = items
+    }
+
+    private func addBrassPlaque(title: String, bookCount: Int, plankY: Double) {
         let plaqueMat = SCNMaterial()
-        plaqueMat.lightingModel = .blinn
-        plaqueMat.diffuse.contents = tex
-        plaqueMat.specular.contents = platformColor(r: 0.85, g: 0.72, b: 0.44, a: 1.0)
-        plaqueMat.shininess = 0.25
+        if let maps = ScriptoriumMaterials.makeBrassPlaquePBRMaps(title: title, count: bookCount) {
+            plaqueMat.lightingModel = .physicallyBased
+            plaqueMat.diffuse.contents = maps.albedo
+            plaqueMat.normal.contents = maps.normal
+            plaqueMat.normal.intensity = 0.85
+            plaqueMat.roughness.contents = maps.roughness
+            plaqueMat.metalness.contents = maps.metalness
+        } else {
+            plaqueMat.lightingModel = .blinn
+            plaqueMat.diffuse.contents = LibraryTextureBuilder.makeBrassPlaqueTexture(title: title, count: bookCount)
+        }
 
         let edgeMat = SCNMaterial()
-        edgeMat.lightingModel = .blinn
-        edgeMat.diffuse.contents = platformColor(r: 0.34, g: 0.24, b: 0.12, a: 1.0)
+        edgeMat.lightingModel = .physicallyBased
+        edgeMat.diffuse.contents = platformColor(r: 0.42, g: 0.30, b: 0.14, a: 1.0)
+        edgeMat.roughness.contents = 0.38
+        edgeMat.metalness.contents = 0.85
 
-        let geo = SCNBox(width: 0.90, height: 0.144, length: 0.022, chamferRadius: 0.006)
+        let geo = SCNBox(width: 0.90, height: 0.132, length: 0.018, chamferRadius: 0.005)
         geo.materials = [plaqueMat, edgeMat, edgeMat, edgeMat, edgeMat, edgeMat]
 
         let plaque = SCNNode(geometry: geo)
-        // Incassata pulitamente entro lo spessore frontale della mensola in noce
-        plaque.position = SCNVector3(0, plankY, (shelfDepth + 0.18) * 0.5 + 0.011)
+        plaque.position = SCNVector3(0, plankY, shelfDepth * 0.5 + 0.009)
         architectureContainer.addChildNode(plaque)
     }
 
-    private func addBookend(atX x: Double, floorY: Double, facing: Double, material: SCNMaterial) {
-        let holder = SCNNode()
-        holder.position = SCNVector3(x, floorY, 0.02)
-
-        // Solido fermalibro a zoccolo in bronzo anticato
-        let uprightGeo = SCNBox(width: 0.05, height: 0.54, length: 0.48, chamferRadius: 0.008)
-        uprightGeo.materials = [material]
-        let upright = SCNNode(geometry: uprightGeo)
-        upright.position = SCNVector3(-facing * 0.01, 0.27, 0)
-        upright.castsShadow = true
-        holder.addChildNode(upright)
-
-        // Gradino di base massiccio e compatto
-        let baseGeo = SCNBox(width: 0.115, height: 0.055, length: 0.50, chamferRadius: 0.008)
-        baseGeo.materials = [material]
-        let base = SCNNode(geometry: baseGeo)
-        base.position = SCNVector3(-facing * 0.042, 0.0275, 0)
-        base.castsShadow = true
-        holder.addChildNode(base)
-
-        booksContainer.addChildNode(holder)
-    }
-
-    @discardableResult
-    private func addBookVolume(
+    private func buildBookNode(
         name: String,
-        title: String,
+        entry: LibraryEntry,
         shelfmark: String,
         style: AntiqueBindingStyle,
-        width: Double,
+        thickness: Double,
         height: Double,
-        floorY: Double,
-        xCenter: Double,
-        zOffset: Double,
+        coverWidth: Double,
+        realCover: CGImage?,
         isCurrent: Bool,
         hasRibbon: Bool,
         seed: UInt64
     ) -> SCNNode {
-        let bookDepth: Double = 0.72
-        let spineImg = LibraryTextureBuilder.makeSpineTexture(
-            title: title,
+        let palette = LibraryTextureBuilder.bindingColors(for: style)
+
+        let sideMat = SCNMaterial()
+        sideMat.lightingModel = .physicallyBased
+        sideMat.diffuse.contents = platformColor(r: palette.edge.0, g: palette.edge.1, b: palette.edge.2, a: 1.0)
+        sideMat.normal.contents = ScriptoriumMaterials.leatherNormalMap
+        sideMat.normal.intensity = style == .vellum ? 0.14 : 0.22
+        sideMat.roughness.contents = style == .vellum ? 0.84 : 0.72
+        sideMat.metalness.contents = 0.0
+
+        let spineMat = SCNMaterial()
+        if let maps = ScriptoriumMaterials.makeSpinePBRMaps(
+            title: entry.title,
             shelfmark: shelfmark,
             style: style,
             seedValue: seed,
             isCurrent: isCurrent
-        )
-        let palette = LibraryTextureBuilder.bindingColors(for: style)
+        ) {
+            spineMat.lightingModel = .physicallyBased
+            spineMat.diffuse.contents = maps.albedo
+            spineMat.normal.contents = maps.normal
+            spineMat.normal.intensity = 0.28
+            spineMat.roughness.contents = maps.roughness
+            spineMat.metalness.contents = maps.metalness
+        } else {
+            spineMat.lightingModel = .lambert
+            spineMat.diffuse.contents = sideMat.diffuse.contents
+        }
 
-        let sideMat = SCNMaterial()
-        sideMat.lightingModel = .lambert
-        sideMat.diffuse.contents = platformColor(r: palette.edge.0, g: palette.edge.1, b: palette.edge.2, a: 1.0)
+        let edgeMat = SCNMaterial()
+        edgeMat.lightingModel = .lambert
+        edgeMat.diffuse.contents = pageEdgeTex ?? platformColor(r: 0.84, g: 0.78, b: 0.67, a: 1.0)
 
-        let spineMat = SCNMaterial()
-        spineMat.lightingModel = .lambert
-        spineMat.diffuse.contents = spineImg ?? sideMat.diffuse.contents
+        // Materiale [3] = piatto anteriore (+X): vera copertina PDF stampata fedele, o rilegatura antica di fallback!
+        let frontCoverMat = SCNMaterial()
+        if let realCover {
+            frontCoverMat.lightingModel = .lambert
+            frontCoverMat.diffuse.contents = realCover
+            frontCoverMat.diffuse.minificationFilter = .linear
+            frontCoverMat.diffuse.magnificationFilter = .linear
+            frontCoverMat.normal.contents = ScriptoriumMaterials.coverPaperNormalMap
+            frontCoverMat.normal.intensity = 0.28
+        } else if let maps = ScriptoriumMaterials.makeFrontCoverPBRMaps(title: entry.title, style: style) {
+            frontCoverMat.lightingModel = .physicallyBased
+            frontCoverMat.diffuse.contents = maps.albedo
+            frontCoverMat.normal.contents = maps.normal
+            frontCoverMat.normal.intensity = 0.26
+            frontCoverMat.roughness.contents = maps.roughness
+            frontCoverMat.metalness.contents = maps.metalness
+        } else {
+            frontCoverMat.lightingModel = .lambert
+            frontCoverMat.diffuse.contents = sideMat.diffuse.contents
+        }
 
-        let topMat = SCNMaterial()
-        topMat.lightingModel = .lambert
-        topMat.diffuse.contents = pageEdgeTex ?? platformColor(r: 0.80, g: 0.74, b: 0.62, a: 1.0)
-
-        let geo = SCNBox(
-            width: width,
+        let geo = ScriptoriumMaterials.makeCurvedShelfBookGeometry(
+            width: thickness,
             height: height,
-            length: bookDepth,
-            chamferRadius: min(width * 0.14, 0.036)
+            depth: coverWidth
         )
-        geo.materials = [spineMat, sideMat, sideMat, sideMat, topMat, sideMat]
+        geo.materials = [spineMat, sideMat, edgeMat, frontCoverMat]
 
         let node = SCNNode(geometry: geo)
         node.name = name
-        node.position = SCNVector3(xCenter, floorY + height * 0.5, zOffset)
         node.castsShadow = true
 
-        // 5 nervi orizzontali 3D in rilievo sul dorso
-        let bandMat = SCNMaterial()
-        bandMat.lightingModel = .lambert
-        bandMat.diffuse.contents = platformColor(
-            r: palette.edge.0 * 0.92,
-            g: palette.edge.1 * 0.90,
-            b: palette.edge.2 * 0.88,
-            a: 1.0
-        )
-        let bandFractions: [Double] = [-0.36, -0.17, 0.02, 0.21, 0.38]
-        let bandGeo = SCNBox(width: width * 0.94, height: 0.028, length: 0.022, chamferRadius: 0.008)
-        bandGeo.materials = [bandMat]
-        for frac in bandFractions {
-            let rib = SCNNode(geometry: bandGeo)
-            rib.name = name
-            rib.position = SCNVector3(0, height * frac, bookDepth * 0.5 + 0.003)
-            node.addChildNode(rib)
-        }
-
-        // Nastrino segnalibro cremisi
         if hasRibbon {
             let ribMat = SCNMaterial()
             ribMat.lightingModel = .lambert
-            ribMat.diffuse.contents = platformColor(r: 0.62, g: 0.11, b: 0.13, a: 1.0)
-            let ribGeo = SCNBox(width: min(0.04, width * 0.22), height: 0.14, length: 0.008, chamferRadius: 0.002)
+            ribMat.diffuse.contents = platformColor(r: 0.58, g: 0.10, b: 0.12, a: 1.0)
+            let ribGeo = SCNBox(width: min(0.036, thickness * 0.20), height: 0.12, length: 0.008, chamferRadius: 0.002)
             ribGeo.materials = [ribMat]
             let ribNode = SCNNode(geometry: ribGeo)
             ribNode.name = name
-            ribNode.position = SCNVector3(0, height * 0.5 + 0.03, bookDepth * 0.44)
+            ribNode.position = SCNVector3(0, height * 0.5 + 0.02, coverWidth * 0.40)
             node.addChildNode(ribNode)
         }
 
-        booksContainer.addChildNode(node)
         return node
     }
 
     private func updateLighting(animated: Bool) {
+        renderBridge.setTargets(lampLit: isLampLit)
         if animated {
             SCNTransaction.begin()
             SCNTransaction.animationDuration = 0.35
         }
-        keyLightNode.light?.intensity = isLampLit ? 960 : 340
-        rakingLightNode.light?.intensity = isLampLit ? 220 : 120
-        ambientLightNode.light?.intensity = isLampLit ? 320 : 195
+        scene.lightingEnvironment.intensity = isLampLit ? 0.22 : 0.09
+        keyLightNode.light?.intensity = isLampLit ? 460 : 150
+        rakingLightNode.light?.intensity = isLampLit ? 120 : 50
+        ambientLightNode.light?.intensity = isLampLit ? 105 : 48
         if animated {
             SCNTransaction.commit()
         }
@@ -969,6 +1105,7 @@ final class Library3DSceneController: NSObject, SCNSceneRendererDelegate {
 
     private func clampScrollTarget() {
         targetScrollY = min(max(targetScrollY, minScrollY), 0.0)
+        renderBridge.setTargets(scrollY: targetScrollY)
     }
 
     func handleScroll(deltaY: Double) {
@@ -977,42 +1114,44 @@ final class Library3DSceneController: NSObject, SCNSceneRendererDelegate {
         clampScrollTarget()
     }
 
-    // MARK: - Hover, Click & Parallax
+    // MARK: - Hover, Click (Focus Face-Out → Open) & Parallax
 
     func handleHover(at point: CGPoint, viewSize: CGSize) {
         if viewSize.width > 0, viewSize.height > 0 {
             let nx = Double(point.x / viewSize.width) - 0.5
             let ny = Double(point.y / viewSize.height) - 0.5
-            targetParallax = SIMD2<Double>(nx * 0.50, ny * 0.20)
+            targetParallax = SIMD2<Double>(nx * 0.42, ny * 0.16)
+            renderBridge.setTargets(parallax: targetParallax)
         }
 
         guard let view = scnView else { return }
         let hits = view.hitTest(point, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue])
         let hitName = hits.first.flatMap { hit -> String? in
-            if let name = hit.node.name, entriesByNodeName[name] != nil { return name }
-            if let pName = hit.node.parent?.name, entriesByNodeName[pName] != nil { return pName }
+            if let name = hit.node.name, itemsByNodeName[name] != nil { return name }
+            if let pName = hit.node.parent?.name, itemsByNodeName[pName] != nil { return pName }
             return nil
         }
 
         if hitName != hoveredNodeName {
-            if let prev = hoveredNodeName,
-               let prevNode = booksContainer.childNode(withName: prev, recursively: false),
-               let restZ = restingZByNodeName[prev] {
+            if let prev = hoveredNodeName, let prevItem = itemsByNodeName[prev] {
                 SCNTransaction.begin()
-                SCNTransaction.animationDuration = 0.24
-                prevNode.position.z = CGFloat(restZ)
+                SCNTransaction.animationDuration = 0.22
+                let p = prevItem.node.position
+                prevItem.node.position = SCNVector3(Double(p.x), Double(p.y), Double(prevItem.restingZ))
                 SCNTransaction.commit()
             }
 
             hoveredNodeName = hitName
-            if let next = hitName,
-               let nextNode = booksContainer.childNode(withName: next, recursively: false),
-               let restZ = restingZByNodeName[next] {
+            if let next = hitName, let nextItem = itemsByNodeName[next] {
+                let isAlreadyFaceOut = (focusedEntryIDByShelf[nextItem.shelfID] == nextItem.entry.id)
                 SCNTransaction.begin()
-                SCNTransaction.animationDuration = 0.24
-                nextNode.position.z = CGFloat(restZ + 0.30)
+                SCNTransaction.animationDuration = 0.22
+                // Un dorso sporge leggermente al passaggio del puntatore; il libro già frontale resta elegante e saldo
+                let p = nextItem.node.position
+                let nextZ = Double(nextItem.restingZ + (isAlreadyFaceOut ? 0.05 : 0.16))
+                nextItem.node.position = SCNVector3(Double(p.x), Double(p.y), nextZ)
                 SCNTransaction.commit()
-                onHoverEntry?(entriesByNodeName[next])
+                onHoverEntry?(nextItem.entry)
             } else {
                 onHoverEntry?(nil)
             }
@@ -1021,58 +1160,45 @@ final class Library3DSceneController: NSObject, SCNSceneRendererDelegate {
 
     func handleExit() {
         targetParallax = SIMD2<Double>(0, 0)
-        if let prev = hoveredNodeName,
-           let prevNode = booksContainer.childNode(withName: prev, recursively: false),
-           let restZ = restingZByNodeName[prev] {
+        renderBridge.setTargets(parallax: targetParallax)
+        if let prev = hoveredNodeName, let prevItem = itemsByNodeName[prev] {
             SCNTransaction.begin()
-            SCNTransaction.animationDuration = 0.24
-            prevNode.position.z = CGFloat(restZ)
+            SCNTransaction.animationDuration = 0.22
+            let p = prevItem.node.position
+            prevItem.node.position = SCNVector3(Double(p.x), Double(p.y), Double(prevItem.restingZ))
             SCNTransaction.commit()
         }
         hoveredNodeName = nil
         onHoverEntry?(nil)
     }
 
-    func handleClick(at point: CGPoint) {
+    func handleClick(at point: CGPoint, clickCount: Int = 1) {
         guard let view = scnView else { return }
         let hits = view.hitTest(point, options: [.searchMode: SCNHitTestSearchMode.closest.rawValue])
         guard let first = hits.first else { return }
 
-        if let name = first.node.name, let entry = entriesByNodeName[name] {
-            onSelectBook?(entry)
-        } else if let pName = first.node.parent?.name, let entry = entriesByNodeName[pName] {
-            onSelectBook?(entry)
+        let hitName = (first.node.name.flatMap { itemsByNodeName[$0] != nil ? $0 : nil })
+            ?? (first.node.parent?.name.flatMap { itemsByNodeName[$0] != nil ? $0 : nil })
+        guard let hitName, let item = itemsByNodeName[hitName] else { return }
+
+        let isFocused = (focusedEntryIDByShelf[item.shelfID] == item.entry.id)
+        if isFocused || clickCount >= 2 {
+            // Mette in pausa questo SCNView prima di passare al leggio -> 0 conflitto GPU, apertura istantanea!
+            pauseForTransition()
+            onSelectBook?(item.entry)
+        } else {
+            // Ruota dolcemente il dorso cliccato di faccia per mostrarne la copertina reale
+            focusedEntryIDByShelf[item.shelfID] = item.entry.id
+            hoveredNodeName = nil
+            layoutShelf(shelfID: item.shelfID, animated: true)
+            onHoverEntry?(item.entry)
         }
     }
 
     // MARK: - Living Camera & Subtle Flame Flicker
 
     nonisolated func renderer(_ renderer: any SCNSceneRenderer, updateAtTime time: TimeInterval) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.currentParallax += (self.targetParallax - self.currentParallax) * 0.08
-            self.currentScrollY += (self.targetScrollY - self.currentScrollY) * 0.12
-
-            self.cameraNode.position = SCNVector3(
-                self.baseCameraPos.x + self.currentParallax.x,
-                self.baseCameraPos.y + self.currentParallax.y + self.currentScrollY,
-                self.baseCameraPos.z
-            )
-            self.cameraNode.look(
-                at: SCNVector3(
-                    self.currentParallax.x * 0.30,
-                    self.lookTargetYOffset + self.currentParallax.y * 0.22 + self.currentScrollY,
-                    0.0
-                )
-            )
-            self.keyLightNode.position = SCNVector3(-3.6, 3.0 + self.currentScrollY, 4.4)
-            self.keyLightNode.look(at: SCNVector3(0.15, 0.5 + self.currentScrollY, 0.0))
-
-            if self.isLampLit {
-                let flicker = 0.96 + 0.025 * sin(time * 6.2) + 0.015 * sin(time * 12.1 + 0.9)
-                self.keyLightNode.light?.intensity = CGFloat(960.0 * flicker)
-            }
-        }
+        renderBridge.stepOnRenderThread(at: time)
     }
 
     private func romanNumeral(for value: Int) -> String {
@@ -1128,7 +1254,7 @@ final class InteractiveLibrarySCNView: SCNView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        controller?.handleClick(at: convert(event.locationInWindow, from: nil))
+        controller?.handleClick(at: convert(event.locationInWindow, from: nil), clickCount: event.clickCount)
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -1141,6 +1267,7 @@ struct Library3DSceneView: NSViewRepresentable {
     let entries: [LibraryEntry]
     let currentDocumentKey: String?
     let isLampLit: Bool
+    var fileURLProvider: ((LibraryEntry) -> URL)?
     var onHoverEntry: ((LibraryEntry?) -> Void)?
     var onSelectBook: ((LibraryEntry) -> Void)?
     var onToggleLamp: (() -> Void)?
@@ -1152,6 +1279,7 @@ struct Library3DSceneView: NSViewRepresentable {
     func makeNSView(context: Context) -> InteractiveLibrarySCNView {
         let view = InteractiveLibrarySCNView()
         view.controller = context.coordinator
+        context.coordinator.fileURLProvider = fileURLProvider
         context.coordinator.onHoverEntry = onHoverEntry
         context.coordinator.onSelectBook = onSelectBook
         context.coordinator.onToggleLamp = onToggleLamp
@@ -1166,6 +1294,7 @@ struct Library3DSceneView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: InteractiveLibrarySCNView, context: Context) {
+        context.coordinator.fileURLProvider = fileURLProvider
         context.coordinator.onHoverEntry = onHoverEntry
         context.coordinator.onSelectBook = onSelectBook
         context.coordinator.onToggleLamp = onToggleLamp
@@ -1176,6 +1305,13 @@ struct Library3DSceneView: NSViewRepresentable {
             isLampLit: isLampLit
         )
     }
+
+    static func dismantleNSView(_ nsView: InteractiveLibrarySCNView, coordinator: Library3DSceneController) {
+        coordinator.pauseForTransition()
+        nsView.delegate = nil
+        nsView.controller = nil
+        nsView.scene = nil
+    }
 }
 #else
 struct Library3DSceneView: UIViewRepresentable {
@@ -1183,6 +1319,7 @@ struct Library3DSceneView: UIViewRepresentable {
     let entries: [LibraryEntry]
     let currentDocumentKey: String?
     let isLampLit: Bool
+    var fileURLProvider: ((LibraryEntry) -> URL)?
     var onHoverEntry: ((LibraryEntry?) -> Void)?
     var onSelectBook: ((LibraryEntry) -> Void)?
     var onToggleLamp: (() -> Void)?
@@ -1193,6 +1330,7 @@ struct Library3DSceneView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> SCNView {
         let view = SCNView()
+        context.coordinator.controller.fileURLProvider = fileURLProvider
         context.coordinator.controller.onHoverEntry = onHoverEntry
         context.coordinator.controller.onSelectBook = onSelectBook
         context.coordinator.controller.onToggleLamp = onToggleLamp
@@ -1213,6 +1351,7 @@ struct Library3DSceneView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
+        context.coordinator.controller.fileURLProvider = fileURLProvider
         context.coordinator.controller.onHoverEntry = onHoverEntry
         context.coordinator.controller.onSelectBook = onSelectBook
         context.coordinator.controller.onToggleLamp = onToggleLamp
@@ -1222,6 +1361,12 @@ struct Library3DSceneView: UIViewRepresentable {
             currentDocumentKey: currentDocumentKey,
             isLampLit: isLampLit
         )
+    }
+
+    static func dismantleUIView(_ uiView: SCNView, coordinator: Coordinator) {
+        coordinator.controller.pauseForTransition()
+        uiView.delegate = nil
+        uiView.scene = nil
     }
 
     @MainActor

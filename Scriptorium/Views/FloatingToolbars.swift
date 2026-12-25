@@ -90,6 +90,23 @@ struct TopFloatingToolbar: View {
             .accessibilityLabel("Esporta PDF annotato")
 
             Button {
+                state.isSettingsPresented.toggle()
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(
+                        state.isSettingsPresented
+                            ? ScriptoriumPalette.brassHighlight
+                            : Color(red: 0.95, green: 0.90, blue: 0.82)
+                    )
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Carta e superficie")
+            .accessibilityLabel("Carta e superficie")
+
+            Button {
                 withAnimation(.easeInOut(duration: 0.35)) {
                     state.isLampLit.toggle()
                 }

@@ -43,6 +43,9 @@ struct LibraryShelfView: View {
                 entries: displayedEntries,
                 currentDocumentKey: state.currentDocumentKey,
                 isLampLit: state.isLampLit,
+                fileURLProvider: { entry in
+                    state.libraryFileURL(for: entry)
+                },
                 onHoverEntry: { entry in
                     hoveredEntry = entry
                 },
@@ -341,8 +344,8 @@ struct LibraryShelfView: View {
             } else {
                 Text(
                     state.libraryShelves.count > 1
-                        ? "Scorri in verticale per passare da uno scaffale all'altro · clicca un dorso per aprirlo"
-                        : "Avvicina il puntatore a un dorso per estrarlo leggermente dallo scaffale"
+                        ? "Scorri in verticale tra gli scaffali · clicca un dorso per girarlo, clicca la copertina per aprirlo"
+                        : "Clicca un dorso per portarlo di faccia · clicca la copertina frontale per aprire il volume"
                 )
                     .font(.system(size: 12, design: .serif).italic())
                     .foregroundStyle(Color(red: 0.92, green: 0.86, blue: 0.74).opacity(0.68))
